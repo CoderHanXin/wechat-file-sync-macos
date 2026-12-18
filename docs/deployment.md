@@ -8,15 +8,21 @@
 
 ```sh
 bash test.sh
-bash build.sh 0.6.10-test
+bash test-desktop.sh
+bash test-archive-performance.sh
+bash test-v4-roundtrip.sh
+bash build.sh 0.8.0
+bash test-release-hard-links.sh 0.8.0
 bash test-install.sh
 ```
 
-此例输出 `dist/WeChatFileSync-v0.6.10-test-macOS.zip` 和同名 `.sha256` 文件，包含通用 `WeChatFileSync.app`、安装与卸载脚本、许可证和文档。目标 macOS 13+，ARM64／x86_64。当前为 ad-hoc 本地签名，Intel 实机验证、公证和下载后首次启动兼容性分别验收。
+此例输出 `dist/WeChatFileSync-v0.8.0-macOS.zip` 和同名 `.sha256` 文件，包含通用 `WeChatFileSync.app`、安装与卸载脚本、许可证和文档。目标 macOS 13+，ARM64／x86_64。当前为 ad-hoc 本地签名，Intel 实机验证、公证和下载后首次启动兼容性分别验收。
 
 `bash test-desktop.sh` 另编译 `DESKTOP_TESTING` 图形夹具，仅临时假账号，不启动真实 worker。需要可连接 WindowServer 的图形会话；没有既有屏幕录制权限时不请求权限，保存文字 PDF 并检查结构，完整原生控件外观另行人工验证。生产包不包含测试入口。人工查看布局可用 `bash test-desktop.sh --manual`；它只保留假账号窗口，禁用业务和登录项动作，详见用户指南。
 
 ## 安装与升级
+
+0.8.0 首次使用已有 v5 配置时请求升级确认。先阅读[数据库升级和回退流程](archive-v0.8.md)。
 
 解压完整目录后运行 `Install.command`，目标为 `~/Applications/WeChatFileSync.app`。源包及已有目标的标识必须为 `0xRock3.WechatFileSync`，脚本校验签名和可执行文件，不覆盖符号链接或其他应用身份。
 
