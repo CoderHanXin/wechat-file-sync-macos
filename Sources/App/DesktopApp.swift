@@ -10,6 +10,7 @@ private final class DesktopWorker {
     private let queue = DispatchQueue(label: "wechat-file-sync.session", qos: .utility)
     private var session: ApplicationSession?
     private var timer: DispatchSourceTimer?
+    private var lastPublished: ApplicationSnapshot?
     var update: ((ApplicationSnapshot?, String?) -> Void)?
     private let makeSession: () throws -> ApplicationSession
     private let scanInterval: TimeInterval
@@ -18,12 +19,26 @@ private final class DesktopWorker {
         self.makeSession = makeSession ?? {
             let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("WeChatFileSync", isDirectory: true)
-            return try ApplicationSession(database: support.appendingPathComponent("state.sqlite"),
-                rootAuthorization: { root in try securityScope(bookmark: root.bookmark, expected: root.url, identity: root.identity) },
+            let session = try ApplicationSession(database: support.appendingPathComponent("state.sqlite"),
+                rootAuthorization: { root in try rootBookmarkScope(root.bookmark) },
                 sourceAuthorization: { account in
                     let lease = try sourceScope(account)
                     return lease
                 })
+            if try !session.store.archiveOnly, try !session.store.accounts.accounts().isEmpty {
+                let confirmed = DispatchQueue.main.sync {
+                    NSApp.activate(ignoringOtherApps: true)
+                    let prompt = NSAlert()
+                    prompt.messageText = "升级到 0.8.0 归档模式？"
+                    prompt.informativeText = "先备份同步记录。以后只在归档目录建立硬链接，保留原有文件和权限。双方均不存在的记录经核对满 7 天后清理。回到 0.7.1 前需回退数据库。"
+                    prompt.addButton(withTitle: "备份并升级")
+                    prompt.addButton(withTitle: "暂不升级")
+                    return prompt.runModal() == .alertFirstButtonReturn
+                }
+                guard confirmed else { throw SyncError.message("已取消升级，同步未启动") }
+            }
+            try session.store.enableArchive()
+            return session
         }
         self.scanInterval = scanInterval
     }
@@ -41,14 +56,19 @@ private final class DesktopWorker {
         }
     }
 
+    func wake() { queue.async { self.session?.wake(); self.tick() } }
+
     private func tick() {
         guard let session else { return }
-        do { try session.scan(); publish() }
+        #if !DESKTOP_TESTING
+        guard session.due else { return }
+        #endif
+        do { try session.scan(); publish(skipUnchanged:true) }
         catch where isDatabaseBusy(error) { publish() }
         catch { publish(error: String(describing: error)) }
     }
 
-    private func publish(error: String? = nil) {
+    private func publish(error: String? = nil, skipUnchanged: Bool = false) {
         let snapshot: ApplicationSnapshot?
         let message: String?
         do { snapshot = try session?.snapshot(); message = error }
@@ -61,6 +81,8 @@ private final class DesktopWorker {
             snapshot = nil; message = failure
             session?.stopScanning(failure)
         }
+        if skipUnchanged, message == nil, let snapshot, lastPublished == snapshot { return }
+        lastPublished = message == nil ? snapshot : nil
         DispatchQueue.main.async { self.update?(snapshot, message) }
     }
 
@@ -107,7 +129,6 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
     private var rootSelectionError: String?
     private let accountPicker = NSPopUpButton()
     private let accountInfo = NSTextField(wrappingLabelWithString: "添加账号后，只同步之后收到的新文件。")
-    fileprivate let readOnly = NSSwitch()
     fileprivate let syncSwitch = NSSwitch()
     private let more = NSPopUpButton(frame: .zero, pullsDown: true)
     private var managedAccountGroup: NSView!
@@ -191,8 +212,11 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
                 if value?.root == nil || value?.accounts.isEmpty == true || error != nil { self.showSettings(nil) }
             }
         }
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector:#selector(wokeUp(_:)), name:NSWorkspace.didWakeNotification, object:nil)
         worker.start()
     }
+
+    @objc private func wokeUp(_ note: Notification) { worker.wake() }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         showSettings(nil); return true
@@ -252,9 +276,8 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
         button.bezelStyle = .roundRect; button.controlSize = .small; button.font = .systemFont(ofSize: 12)
         button.setContentHuggingPriority(.required, for: .horizontal)
         switch action {
-        case #selector(pauseAccount(_:)): button.toolTip = "暂停只影响新文件；已保存文件的改名、移动仍会更新到微信。"
+        case #selector(pauseAccount(_:)): button.toolTip = "暂停期间的新文件会在重新开启后补同步。"
         case #selector(removeAccount(_:)): button.toolTip = "停止同步和文件位置更新，保留文件，不删除微信账号。"
-        case #selector(restoreLinks(_:)): button.toolTip = "原文件放回保存位置后会自动恢复。找回另一份副本时，可在这里选择。"
         case #selector(authorizeRoot(_:)): button.toolTip = "选择保存文件的位置；已有账号时只能重新选择原文件夹以恢复访问。"
         case #selector(addAccount(_:)): button.toolTip = "查看还可以添加哪些微信账号。"
         default: break
@@ -389,15 +412,13 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
         accountPicker.target = self; accountPicker.action = #selector(selectAccount(_:))
         accountPicker.controlSize = .small; accountPicker.font = .systemFont(ofSize: 12)
         accountPicker.widthAnchor.constraint(equalToConstant: 260).isActive = true
-        readOnly.target = self; readOnly.action = #selector(toggleReadOnly(_:))
-        readOnly.toolTip = "只影响以后新保存的文件；复用已有文件时保留原权限。"
         syncSwitch.target = self; syncSwitch.action = #selector(pauseAccount(_:))
-        syncSwitch.toolTip = "关闭后不再保存新文件；已保存文件的改名、移动仍会更新到微信。"
+        syncSwitch.toolTip = "暂停期间的新文件会在重新开启后补同步。"
         login.target = self; login.action = #selector(toggleLogin(_:))
         loginStatus.font = .systemFont(ofSize: 11); loginStatus.textColor = .secondaryLabelColor
         more.bezelStyle = .roundRect; more.controlSize = .small; more.font = .systemFont(ofSize: 12)
         more.addItem(withTitle: "更多操作")
-        for (title, action) in [("恢复文件关联…", #selector(restoreLinks(_:))), ("恢复管理此账号…", #selector(authorizeAccount(_:))), ("停止管理此账号…", #selector(removeAccount(_:)))] {
+        for (title, action) in [("恢复归档文件…", #selector(restoreArchive(_:))), ("恢复管理此账号…", #selector(authorizeAccount(_:))), ("停止管理此账号…", #selector(removeAccount(_:)))] {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: ""); item.target = self; more.menu?.addItem(item)
         }
         more.menu?.autoenablesItems = false
@@ -432,14 +453,13 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
         managedAccountGroup.widthAnchor.constraint(equalTo: accountGroups.widthAnchor).isActive = true
         setupGroup.widthAnchor.constraint(equalTo: accountGroups.widthAnchor).isActive = true
         setupFeedback.widthAnchor.constraint(equalTo: accountGroups.widthAnchor).isActive = true
-        let syncGroup = group([settingRow("同步新文件", detail: "开启后，自动保存微信新收到的文件。", control: syncSwitch),
-            settingRow("文件只读", detail: "新保存的文件设为只读。需要编辑时，请另存一份。", control: readOnly)])
+        let syncGroup = group([settingRow("同步新文件", detail: "仅同步月份目录下的微信文件和无来源标记的文件，跳过子目录。", control: syncSwitch)])
         let folderTitle = NSTextField(labelWithString: "账号文件夹"); folderTitle.font = .systemFont(ofSize: 13)
         let folderContent = column([folderTitle, accountInfo], spacing: 5)
         accountInfo.widthAnchor.constraint(equalTo: folderContent.widthAnchor).isActive = true
         let folderGroup = group([folderContent, row(button("在 Finder 中打开", #selector(openAccountFolder(_:))), spacer())])
         syncSection = section("文件同步", syncGroup)
-        folderSection = section("文件位置", folderGroup, note: "在保存范围内改名或移动文件，微信里的文件链接会自动更新。")
+        folderSection = section("文件位置", folderGroup, note: "归档与微信共享内容和权限。同卷改名或移动不影响微信打开，删除一侧不影响另一侧。独立编辑请另存一份。")
         accountPage = column([section("微信账号", accountGroups, trailing: accountStatus), syncSection, folderSection], spacing: 28)
         let rootTitle = NSTextField(labelWithString: "文件保存位置"); rootTitle.font = .systemFont(ofSize: 13)
         rootFeedback.font = .systemFont(ofSize: 12)
@@ -455,10 +475,10 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
         login.controlSize = .small; login.setAccessibilityLabel("登录时启动")
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "开发版"
         let versionLabel = NSTextField(labelWithString: version); versionLabel.font = .systemFont(ofSize: 12); versionLabel.textColor = .secondaryLabelColor
-        storageSection = section("存储", rootGroup, note: "不同账号分别保存，文件改名或移动后仍可从微信打开。")
+        storageSection = section("存储", rootGroup, note: "不同账号分别保存。微信文件夹和保存位置需要位于同一磁盘卷。")
         generalPage = column([storageSection,
             section("启动", group([row(loginText, spacer(), login)])),
-            section("关于", group([settingRow("微信文件同步", detail: "保存微信新文件，维护原消息中的文件关联。", control: versionLabel)]))], spacing: 28)
+            section("关于", group([settingRow("微信文件同步", detail: "为微信新文件创建归档硬链接。", control: versionLabel)]))], spacing: 28)
         let side = SettingsSurface(.sidebar)
         let sideStack = column([], spacing: 6); sideStack.translatesAutoresizingMaskIntoConstraints = false
         for (index, title) in ["账号与文件", "通用"].enumerated() {
@@ -575,10 +595,9 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
                 item.isHidden = account?.removed != true
             } else {
                 item.isEnabled = item.isEnabled && account?.removed == false
-                if item.action == #selector(restoreLinks(_:)) { item.isEnabled = item.isEnabled && !(snapshot?.recoverable[account?.id ?? ""] ?? []).isEmpty }
+                if item.action == #selector(restoreArchive(_:)) { item.isEnabled = item.isEnabled && !(snapshot?.restorableArchives[account?.id ?? ""] ?? []).isEmpty }
             }
         }
-        readOnly.isEnabled = !busy && !stateUnavailable && account != nil && account?.removed == false && !terminating
         login.isEnabled = !busy && !stateUnavailable && !terminating
         renderAccountSetup(accounts: accounts, editable: editable)
     }
@@ -709,10 +728,9 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
             accountInfo.toolTip = "可在整个保存位置内查找改名或移动后的文件。\n微信文件夹：\(account.source)"
             accountPicker.toolTip = account.source
             syncSwitch.state = account.intakeEnabled && !account.removed ? .on : .off
-            readOnly.state = snapshot?.readOnly[account.id] == false ? .off : .on
         } else {
             accountInfo.stringValue = "先添加微信账号，再选择文件保存位置。"
-            accountInfo.toolTip = nil; accountPicker.toolTip = nil; syncSwitch.state = .off; readOnly.state = .on
+            accountInfo.toolTip = nil; accountPicker.toolTip = nil; syncSwitch.state = .off
         }
     }
 
@@ -780,7 +798,7 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
     @objc private func openRoot(_ sender: Any?) {
         guard !stateUnavailable, let root = snapshot?.root else { return }
         do {
-            let lease = try securityScope(bookmark: root.bookmark, expected: root.url, identity: root.identity)
+            let lease = try securityScope(root)
             defer { withExtendedLifetime(lease) {} }
             NSWorkspace.shared.open(lease.url)
         } catch { _ = alert("无法打开目录", String(describing: error)) }
@@ -845,7 +863,7 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
     @objc private func openAccountFolder(_ sender: Any?) {
         guard !stateUnavailable, let account, let root = snapshot?.root else { return }
         do {
-            let lease = try securityScope(bookmark: root.bookmark, expected: root.url, identity: root.identity)
+            let lease = try securityScope(root)
             defer { withExtendedLifetime(lease) {} }
             let folder = try checkedFile(root.url, relative: account.archiveRelative)
             guard try readFileInfo(folder.path)?.identity == account.archiveIdentity else {
@@ -1032,7 +1050,8 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
                 try session.change { store in
                     let root = try session.savedRootAccess()
                     defer { withExtendedLifetime(root) {} }
-                    let sourceURL = try WeChatDirectories.authorizedSource(grant: source.url, expected: account.sourceURL, identity: account.sourceIdentity)
+                    let current = try store.accounts.configurationAccount(account.id)
+                    let sourceURL = try WeChatDirectories.authorizedSource(grant: source.url, expected: current.sourceURL, identity: current.sourceIdentity)
                     try AccountManager(repository: store.accounts).reauthorize(account.id, source: sourceURL, bookmark: bookmark, restoring: account.removed)
                 }
             }, onError: { [weak self] in self?.showSetupError($0) })
@@ -1054,64 +1073,25 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
         }
     }
 
-    @objc private func toggleReadOnly(_ sender: Any?) {
-        guard let account else { return }
-        let enabled = readOnly.state == .on
-        perform { session in try session.change { try $0.setReadOnly(account.id, enabled) } }
-    }
-
-    @objc private func restoreLinks(_ sender: Any?) {
-        guard let account, !account.removed else { return }
-        let entities = snapshot?.recoverable[account.id] ?? []
-        guard !entities.isEmpty else { _ = alert("没有需要重新选择文件的记录", "原文件放回保存位置后，程序会自动恢复它在微信中的打开位置。"); return }
+    @objc private func restoreArchive(_ sender: Any?) {
+        guard let account, !account.removed, let choices = snapshot?.restorableArchives[account.id], !choices.isEmpty else { return }
         let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 490, height: 26))
-        for entity in entities { picker.addItem(withTitle: entity.relative) }
-        let alert = NSAlert(); alert.messageText = "哪个微信文件打不开？"; alert.informativeText = "账号：\(account.name)\n选择原来的记录，下一步再选择你找回的文件。"
-        alert.accessoryView = picker; alert.addButton(withTitle: "选择找回的文件…"); alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let entityID = entities[picker.indexOfSelectedItem].id
-        let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.canChooseFiles = true; panel.allowsMultipleSelection = false
-        panel.directoryURL = snapshot?.root?.url; panel.message = "请选择已放入保存文件夹的文件。不会搬动或修改它。"
-        guard panel.runModal() == .OK, let candidate = panel.url else { return }
-        perform({ session -> RecoveryPreview in
-            let root = try rootLease(session.store.accounts)
-            let source = try sourceScope(account)
+        for entity in choices { picker.addItem(withTitle: entity.relative) }
+        let prompt = NSAlert()
+        prompt.messageText = "从微信恢复归档文件？"
+        prompt.informativeText = "先查找原文件。如果只剩微信入口，将在账号文件夹重新建立硬链接，不覆盖同名文件。"
+        prompt.accessoryView = picker
+        prompt.addButton(withTitle: "恢复归档"); prompt.addButton(withTitle: "取消")
+        guard prompt.runModal() == .alertFirstButtonReturn, choices.indices.contains(picker.indexOfSelectedItem) else { return }
+        let id = choices[picker.indexOfSelectedItem].id
+        perform({ session -> URL in
+            let root = try session.savedRootAccess()
+            let current = try session.store.accounts.account(account.id)
+            let source = try sourceScope(current)
             defer { withExtendedLifetime((root, source)) {} }
-            return try LinkRecovery(store: session.store).preview(accountID: account.id, entityID: entityID, file: candidate)
-        }, then: { [weak self] preview in self?.confirmRecovery(preview, account: account) })
-    }
-
-    private func confirmRecovery(_ preview: RecoveryPreview, account: Account) {
-        let alert = NSAlert(); alert.messageText = "让微信重新打开这个文件"
-        alert.informativeText = "账号：\(account.name)\n原位置：\(preview.original.relative)\n所选：\(preview.candidate.path)\n大小：\(preview.info.size) 字节\n勾选要恢复的微信文件记录。"
-        var checkboxes: [NSButton] = []
-        let stack = NSStackView(); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 8
-        for choice in preview.choices {
-            let check = NSButton(checkboxWithTitle: "\(choice.source.originalName) · \(choice.source.relative)\n\(choice.skipReason ?? choice.comparison)", target: nil, action: nil)
-            check.state = choice.skipReason == nil ? .on : .off; check.isEnabled = choice.skipReason == nil
-            check.title = choice.source.originalName
-            let detail = NSTextField(wrappingLabelWithString: "\(choice.source.relative)\n\(choice.skipReason ?? choice.comparison)")
-            detail.font = .systemFont(ofSize: 11); detail.textColor = .secondaryLabelColor
-            detail.widthAnchor.constraint(equalToConstant: 480).isActive = true
-            let group = NSStackView(views: [check, detail]); group.orientation = .vertical; group.alignment = .leading; group.spacing = 3
-            checkboxes.append(check); stack.addArrangedSubview(group)
-        }
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 510, height: min(240, max(50, preview.choices.count * 52))))
-        scroll.hasVerticalScroller = true
-        stack.frame = NSRect(x: 0, y: 0, width: 490, height: max(50, stack.fittingSize.height))
-        scroll.documentView = stack; alert.accessoryView = scroll
-        alert.addButton(withTitle: "确认使用此文件"); alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let selected = Set(zip(preview.choices, checkboxes).filter { $0.1.state == .on && $0.1.isEnabled }.map { $0.0.source.id })
-        guard !selected.isEmpty else { return }
-        perform({ session -> [ScanIssue] in
-            let root = try rootLease(session.store.accounts)
-            let source = try sourceScope(account)
-            defer { withExtendedLifetime((root, source)) {} }
-            return try LinkRecovery(store: session.store).apply(preview, sourceIDs: selected)
-        }, then: { [weak self] issues in
-            _ = self?.alert("恢复结果", "完成 \(selected.count - issues.count) 条，未完成 \(issues.count) 条。\n" + issues.map { "\($0.relative)：\($0.message)" }.joined(separator: "\n"))
-        })
+            let configured = try AccountManager(repository: session.store.accounts).validatedRoot()
+            return try ArchiveWorker(store: session.store, account: current, root: configured.url, watch:false).restore(id)
+        }, then: { [weak self] url in _ = self?.alert("归档文件可用", url.path) })
     }
 
     private func refreshLogin() {
@@ -1157,6 +1137,7 @@ func desktopPreviewTest(output: URL, manual: Bool = false, autoClose: Bool = fal
     for url in [root, source] { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
     let session = try ApplicationSession(database: temporary.appendingPathComponent("state.sqlite"),
         rootAuthorization: { DirectoryLease(url: $0.url) }, sourceAuthorization: { DirectoryLease(url: $0.sourceURL) })
+    try session.store.enableArchive()
     let manager = AccountManager(repository: session.store.accounts)
     try manager.configureRoot(root, bookmark: nil)
     let account = try manager.add(source: source, name: "sample_account_2070", bookmark: nil)
@@ -1181,7 +1162,7 @@ func desktopPreviewTest(output: URL, manual: Bool = false, autoClose: Bool = fal
     controller.window.contentView!.layoutSubtreeIfNeeded()
     controller.window.display()
     controller.window.contentView!.display()
-    guard controller.account?.id == account.id, controller.readOnly.state == .on,
+    guard controller.account?.id == account.id, controller.syncSwitch.state == .on,
           !controller.applicationShouldTerminateAfterLastWindowClosed(NSApp) else { throw SyncError.message("设置窗口状态或生命周期不符") }
     let content = controller.window.contentView!
     let expected = DesktopController.defaultSettingsSize
@@ -1244,13 +1225,15 @@ fileprivate extension DesktopController {
         let history = first.appendingPathComponent("history.txt")
         try Data("existing".utf8).write(to: history)
         let worker = DesktopWorker(makeSession: {
-            try ApplicationSession(database: database, rootAuthorization: { DirectoryLease(url: $0.url) },
+            let session = try ApplicationSession(database: database, rootAuthorization: { DirectoryLease(url: $0.url) },
                 sourceAuthorization: { account in
                     if account.source == first.path && FileManager.default.fileExists(atPath: expired.path) {
                         throw SyncError.message("临时授权已失效")
                     }
                     return DirectoryLease(url: account.sourceURL)
                 })
+            try session.store.enableArchive()
+            return session
         }, scanInterval: 0.2)
         let fakeBookmark = Data("test-parent-grant".utf8)
         let controller = DesktopController(worker: worker, makeBookmark: { url in
@@ -1430,7 +1413,7 @@ fileprivate extension DesktopController {
         render(two, error: nil)
         accountPicker.selectItem(at: 1) // Selection may arrive just before its target/action callback.
         render(two, error: nil)
-        precondition(account?.id == second.id && syncSwitch.state == .off && readOnly.state == .off, "状态刷新不能把账号切换重置为旧账号")
+        precondition(account?.id == second.id && syncSwitch.state == .off, "状态刷新不能把账号切换重置为旧账号")
         selectAccount(nil)
         render(two, error: nil)
         precondition(account?.id == second.id)
@@ -1572,13 +1555,13 @@ fileprivate extension DesktopController {
         var removed = good.accounts[0]; removed.removedAt = 1
         render(ApplicationSnapshot(root: good.root, canChooseRoot: false, accounts: [removed], readOnly: good.readOnly, recoverable: good.recoverable, message: "停止管理"), error: nil)
         precondition(accountInfo.stringValue == good.root!.url.appendingPathComponent(removed.archiveRelative).path)
-        precondition(!syncSwitch.isEnabled && !readOnly.isEnabled && more.isEnabled)
+        precondition(!syncSwitch.isEnabled && more.isEnabled)
         precondition(more.menu?.items.first { $0.action == #selector(authorizeAccount(_:)) }?.title == "恢复管理此账号…")
         precondition(more.menu?.items.first { $0.action == #selector(removeAccount(_:)) }?.isEnabled == false)
         render(good, error: nil)
         render(ApplicationSnapshot(root: nil, canChooseRoot: true, accounts: [], readOnly: [:], recoverable: [:], message: "先添加微信账号"), error: nil)
         precondition(!allowWeChat.isHidden && allowWeChat.isEnabled && managedAccountGroup.isHidden)
-        precondition(!syncSwitch.isEnabled && !readOnly.isEnabled && !more.isEnabled)
+        precondition(!syncSwitch.isEnabled && !more.isEnabled)
         render(good, error: nil)
     }
 
@@ -1588,7 +1571,7 @@ fileprivate extension DesktopController {
         status.stringValue = "临时预览 · 操作不会写入配置"
         statusItem.button?.toolTip = "临时样本界面预览"
         // Preserve normal control appearance while removing every action that can reach real configuration.
-        for control in actionButtons.map({ $0 as NSControl }) + [readOnly, syncSwitch, login, more] { control.target = nil; control.action = nil }
+        for control in actionButtons.map({ $0 as NSControl }) + [syncSwitch, login, more] { control.target = nil; control.action = nil }
         for item in more.menu?.items.dropFirst() ?? [] { item.isEnabled = false; item.target = nil; item.action = nil }
         accountPicker.target = nil; accountPicker.action = nil
         statusItem.menu?.autoenablesItems = false
@@ -1596,20 +1579,20 @@ fileprivate extension DesktopController {
             item.isEnabled = false; item.target = nil; item.action = nil
         }
         precondition(actionButtons.allSatisfy { $0.target == nil && $0.action == nil })
-        precondition([readOnly, syncSwitch, login].allSatisfy { $0.target == nil && $0.action == nil })
+        precondition([syncSwitch, login].allSatisfy { $0.target == nil && $0.action == nil })
         precondition(accountPicker.target == nil && accountPicker.action == nil)
         precondition(more.menu?.items.dropFirst().allSatisfy { $0.target == nil && $0.action == nil } == true)
     }
 
     func reviewReadFailureState(_ good: ApplicationSnapshot) {
         render(nil, error: "状态读取失败：临时注入")
-        precondition(status.stringValue == "需要处理" && setupFeedback.stringValue.contains("状态读取失败") && !readOnly.isEnabled)
+        precondition(status.stringValue == "需要处理" && setupFeedback.stringValue.contains("状态读取失败") && !syncSwitch.isEnabled)
         precondition(actionButtons.allSatisfy { !$0.isEnabled })
         render(nil, error: nil)
         precondition(status.stringValue == "需要处理" && setupFeedback.stringValue.contains("状态读取失败"),
                      "本地刷新不能将读库错误变回旧的正常状态")
         render(good, error: nil)
-        precondition(readOnly.isEnabled && status.stringValue != "需要处理")
+        precondition(syncSwitch.isEnabled && status.stringValue != "需要处理")
     }
 }
 
@@ -1620,6 +1603,7 @@ private func desktopWorkerReviewTest(temporary: URL) throws {
     let database = temporary.appendingPathComponent("worker-state/state.sqlite")
     let worker = DesktopWorker(makeSession: {
         let session = try ApplicationSession(database: database, rootAuthorization: { DirectoryLease(url: $0.url) }, sourceAuthorization: { DirectoryLease(url: $0.sourceURL) })
+        try session.store.enableArchive()
         let manager = AccountManager(repository: session.store.accounts)
         try manager.configureRoot(root, bookmark: nil)
         _ = try manager.add(source: source, name: "queue-fixture", bookmark: nil)
@@ -1652,13 +1636,13 @@ private func desktopWorkerReviewTest(temporary: URL) throws {
     }
     try wait("从运行时占用恢复") { healthy }
 
-    worker.perform({ session in try session.store.accounts.execute("DROP TABLE account_settings") }) { _ in corruptCompleted = true }
+    worker.perform({ session in try session.store.accounts.execute("ALTER TABLE entities RENAME TO broken_entities") }) { _ in corruptCompleted = true }
     try wait("处理读库故障") { corruptCompleted }
     guard readFailed else { throw SyncError.message("读库错误被隐藏为旧的正常状态") }
     let started = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
     var actionCompleted = false, stopped = false
     worker.perform({ session in
-        try session.store.accounts.execute("CREATE TABLE account_settings(account_id TEXT PRIMARY KEY REFERENCES accounts(id), read_only INTEGER NOT NULL CHECK(read_only IN (0,1)))")
+        try session.store.accounts.execute("ALTER TABLE broken_entities RENAME TO entities")
         started.signal()
         guard release.wait(timeout: .now() + 5) == .success else { throw SyncError.message("测试释放超时") }
         return true

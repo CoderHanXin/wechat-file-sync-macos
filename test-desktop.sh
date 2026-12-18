@@ -7,7 +7,7 @@ sources=("$root"/Sources/Core/*.swift)
 for file in "$root"/Sources/App/*.swift; do
     [[ "$file" == */main.swift ]] || sources+=("$file")
 done
-xcrun swiftc -D DESKTOP_TESTING -module-cache-path "$root/build/module-cache" \
+xcrun swiftc -D DESKTOP_TESTING -D ARCHIVE_ONLY -module-cache-path "$root/build/module-cache" \
     "${sources[@]}" "$root/Tests/DesktopPreview/main.swift" -lsqlite3 -o "$root/build/desktop-preview-test"
 rm -f "$root/build/settings-preview.png" "$root/build/settings-preview.pdf"
 if [ -n "${1:-}" ]; then

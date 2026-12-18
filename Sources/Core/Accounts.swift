@@ -3,6 +3,11 @@ import Darwin
 
 extension Identity {
     var key: String { "\(device):\(inode):\(birthSeconds):\(birthNanoseconds)" }
+
+    func matchesAfterDeviceChange(_ current: Identity) -> Bool {
+        inode == current.inode && (birthSeconds != 0 || birthNanoseconds != 0)
+            && birthSeconds == current.birthSeconds && birthNanoseconds == current.birthNanoseconds
+    }
 }
 
 struct ManagedRoot: Codable, Equatable {
@@ -10,7 +15,17 @@ struct ManagedRoot: Codable, Equatable {
     let path: String
     let identity: Identity
     var bookmark: Data?
+    var volumeUUID: UUID? = nil
     var url: URL { URL(fileURLWithPath: path, isDirectory: true) }
+
+    func validateAccess(to directory: URL) throws {
+        let selected = try canonicalDirectory(directory)
+        guard try selected.path == canonicalDirectory(url).path,
+              try readFileInfo(selected.path)?.identity == identity,
+              volumeUUID == nil || volumeUUID == persistentVolumeUUID(selected) else {
+            throw SyncError.message("授权目录与原配置不一致")
+        }
+    }
 }
 
 struct Account: Codable, Equatable {
@@ -44,6 +59,13 @@ func canonicalDirectory(_ url: URL) throws -> URL {
     guard let path = realpath(url.path, nil) else { throw SyncError.system("解析目录", errno) }
     defer { free(path) }
     return URL(fileURLWithPath: String(cString: path), isDirectory: true)
+}
+
+func persistentVolumeUUID(_ url: URL) -> UUID? {
+    // Recreate the URL to avoid cached values from a mount that has since changed.
+    let fresh = URL(fileURLWithPath: url.path)
+    guard let value = try? fresh.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString else { return nil }
+    return UUID(uuidString: value)
 }
 
 func validRelativePath(_ relative: String) -> Bool {

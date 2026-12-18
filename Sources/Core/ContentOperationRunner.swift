@@ -113,7 +113,7 @@ final class ContentOperationRunner {
             op.swappedQuarantine = nil
             if try incoming.attributes()["com.apple.quarantine"] == nil,
                try archived.attributes()["com.apple.quarantine"] != nil {
-                op.swappedQuarantine = try OpenedContent.quarantineOnLink(temp)
+                op.swappedQuarantine = try OpenedContent.quarantineNoFollow(temp)
             }
             try store.atomic { try store.put(op) }
             try incoming.validate(); try archived.validate()

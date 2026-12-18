@@ -267,8 +267,8 @@ struct ContentRecoveryTests {
     }
 
     @Test func contentCommandsAreStrictAndQueriesRemainReadonly() throws {
-        #expect(try Command.parse(["--set-read-only", "id", "on"]) == .setReadOnly("id", true))
-        #expect(try Command.parse(["--apply-read-only", "id", "off"]) == .applyReadOnly("id", false))
+        #expect(throws: SyncError.self) { try Command.parse(["--set-read-only", "id", "on"]) }
+        #expect(throws: SyncError.self) { try Command.parse(["--apply-read-only", "id", "off"]) }
         #expect(try Command.parse(["--list-file-issues"]).readOnly)
         #expect(try Command.parse(["--recover-operations", "id"]) == .recoverOperations("id"))
         for args in [["--set-read-only", "id", "yes"], ["--apply-read-only"], ["--list-file-issues", "--configure"]] {

@@ -46,7 +46,9 @@ final class LinkRecovery {
 
     private func target(_ relative: String, identity: Identity, root: URL, accountID: String) throws -> OpenedContent {
         let file = try OpenedContent(checkedFile(root, relative: relative), identity: identity, scope: root)
-        try file.validatePermissionSupport()
+        if try store.hardLinks, let entity = try store.entities(accountID).first(where: { $0.identity == identity }) {
+            try file.validatePermissionSupport(knownLinks: store.verifiedLinks(entity, at: file.url))
+        } else { try file.validatePermissionSupport() }
         for other in try store.accounts.accounts() where other.id != accountID {
             if try store.entities(other.id).contains(where: { $0.identity == identity }) {
                 throw SyncError.message("文件属于其他账号，不跨账号共享")
@@ -99,7 +101,12 @@ final class LinkRecovery {
                 guard try readFileInfo(path.path) == nil else { throw SyncError.message("原路径已占用") }
                 let operations = try store.operations(accountID)
                 guard !operations.contains(where: { $0.entityID == source.entityID || $0.sourceID == source.id }) else { throw SyncError.message("来源存在未完成操作") }
-                try file.validate()
+                if try store.hardLinks {
+                    let current = try target(relative, identity: preview.info.identity, root: root.url, accountID: accountID)
+                    guard current.info == preview.info, try current.digest() == preview.digest else {
+                        throw SyncError.message("所选文件在恢复期间已变化")
+                    }
+                } else { try file.validate() }
                 var entity = try store.entities(accountID).first { $0.identity == file.info.identity }
                 if entity == nil {
                     entity = ContentEntity(id: UUID().uuidString, accountID: accountID, relative: relative, identity: file.info.identity,
@@ -230,6 +237,38 @@ final class LinkRecovery {
             return
         }
         guard let targetID = op.recoveryTargetID, var entity = try store.entities(op.accountID).first(where: { $0.id == targetID }) else { throw SyncError.message("恢复来源或目标已变化") }
+        if try store.hardLinks {
+            guard entity.identity == expected.identity else { throw SyncError.message("恢复目标身份已变化") }
+            let sourcePath = try hardPath(account.sourceURL, source.relative)
+            let archivePath = try hardPath(root.url, relative)
+            if op.phase == .planned {
+                let content = try target(relative, identity: expected.identity, root: root.url, accountID: account.id)
+                guard content.info == expected, try readFileInfo(sourcePath.path) == nil else {
+                    throw SyncError.message("恢复位置或原文件已变化")
+                }
+                if let digest = op.digest, try content.digest() != digest { throw SyncError.message("所选内容已变化") }
+                op.phase = .installing
+                try store.atomic { try store.put(op) }
+                try content.validate()
+                _ = try context(account.id)
+                if link(archivePath.path, sourcePath.path) != 0 {
+                    let code = errno
+                    try store.atomic { try store.finish(op) }
+                    throw SyncError.system("恢复微信硬链接", code)
+                }
+                try checkpoint?(.recoveryInstalled)
+            }
+            guard try readFileInfo(sourcePath.path)?.identity == entity.identity,
+                  try readFileInfo(archivePath.path)?.identity == entity.identity else {
+                throw SyncError.message("恢复入口被清理或替换，不重新创建")
+            }
+            entity.relative = relative; entity.status = .unchecked; entity.verifiedToken = nil
+            source.entityID = targetID; source.active = true; source.hardLinked = true
+            source.status = .linked; source.endReason = nil; source.linkRelative = relative
+            try store.atomic { try store.finish(op); try store.put(entity); try store.put(source) }
+            try checkpoint?(.completed)
+            return
+        }
         if op.phase == .rollback { try cancel(op, source: source, account: account); return }
         let candidate: OpenedContent
         do {

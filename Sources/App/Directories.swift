@@ -63,15 +63,18 @@ func activateConfigurationUI() {
     app.activate(ignoringOtherApps: true)
 }
 
-func securityScope(bookmark: Data?, expected: URL, identity: Identity) throws -> DirectoryLease {
+func rootBookmarkScope(_ bookmark: Data?) throws -> DirectoryLease {
     guard let bookmark else { throw SyncError.message("缺少目录授权，请重新授权原目录") }
     var stale = false
     let selected = try URL(resolvingBookmarkData: bookmark, options: [.withSecurityScope],
                            relativeTo: nil, bookmarkDataIsStale: &stale)
     guard !stale, selected.startAccessingSecurityScopedResource() else { throw SyncError.message("目录授权已失效，请重新授权原目录") }
-    let lease = DirectoryLease(url: selected) { selected.stopAccessingSecurityScopedResource() }
-    guard try canonicalDirectory(selected).path == canonicalDirectory(expected).path,
-          try readFileInfo(selected.path)?.identity == identity else { throw SyncError.message("授权目录与原配置不一致") }
+    return DirectoryLease(url: selected) { selected.stopAccessingSecurityScopedResource() }
+}
+
+func securityScope(_ root: ManagedRoot) throws -> DirectoryLease {
+    let lease = try rootBookmarkScope(root.bookmark)
+    try root.validateAccess(to: lease.url)
     return lease
 }
 
@@ -109,7 +112,10 @@ func bookmarkScope(_ bookmark: Data) throws -> DirectoryLease {
 
 func rootLease(_ repository: AccountRepository) throws -> DirectoryLease {
     guard let root = try repository.root() else { throw SyncError.message("请先运行 --configure 配置管理根目录") }
-    return try securityScope(bookmark: root.bookmark, expected: root.url, identity: root.identity)
+    if repository.readOnly { return try securityScope(root) }
+    let lease = try rootBookmarkScope(root.bookmark)
+    try AccountManager(repository: repository).refreshAuthorizedRoot(lease.url, previous: root)
+    return lease
 }
 
 @discardableResult
@@ -191,31 +197,10 @@ func runConfiguration(_ command: Command, repository: AccountRepository) throws 
 }
 
 func diagnoseAccess(source: URL, managedRoot: URL) throws {
-    let name = temporaryPrefix + UUID().uuidString
-    let sourceTest = source.appendingPathComponent(name)
-    let destinationTest = managedRoot.appendingPathComponent(name)
-    defer {
-        _ = unlink(sourceTest.path)
-        _ = unlink(destinationTest.path)
+    guard let inbox = try readFileInfo(source.path), let destination = try readFileInfo(managedRoot.path),
+          inbox.directory, destination.directory, inbox.identity.device == destination.identity.device,
+          access(source.path, R_OK | X_OK) == 0, access(managedRoot.path, W_OK | X_OK) == 0 else {
+        throw SyncError.message("请检查目录授权及磁盘卷")
     }
-    let sourceFD = open(sourceTest.path, O_CREAT | O_EXCL | O_WRONLY, mode_t(0o600))
-    guard sourceFD >= 0 else { throw SyncError.system("创建微信目录测试文件", errno) }
-    close(sourceFD)
-    let rootFD = open(destinationTest.path, O_CREAT | O_EXCL | O_WRONLY, mode_t(0o600))
-    guard rootFD >= 0 else { throw SyncError.system("创建管理目录测试文件", errno) }
-    close(rootFD)
-    try systemCall(unlink(destinationTest.path), "清理管理目录测试文件")
-    print("两个目录均可写入")
-    if link(sourceTest.path, destinationTest.path) == 0 {
-        print("跨目录建立文件链接成功")
-        try systemCall(unlink(destinationTest.path), "清理测试链接")
-    } else {
-        print("跨目录建立文件链接失败：\(String(cString: strerror(errno)))")
-    }
-    if renamex_np(sourceTest.path, destinationTest.path, UInt32(RENAME_EXCL)) == 0 {
-        print("跨目录移动文件成功")
-        try systemCall(renamex_np(destinationTest.path, sourceTest.path, UInt32(RENAME_EXCL)), "恢复测试文件")
-    } else {
-        print("跨目录移动文件失败：\(String(cString: strerror(errno)))")
-    }
+    print("来源可读，保存位置可写且位于同一卷。未创建测试文件。")
 }

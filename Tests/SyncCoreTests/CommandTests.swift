@@ -7,7 +7,7 @@ struct CommandTests {
         #expect(try Command.parse(["--background"]) == .background)
         #expect(try Command.parse(["--check-stopped"]) == .checkStopped)
         #expect(try Command.parse(["--disable-login-item"]) == .disableLogin)
-        #expect(try Command.parse(["--restore-links", "account", "entity", "--file", "/tmp/copy"]) == .restoreLinks("account", "entity", "/tmp/copy"))
+        #expect(throws: SyncError.self) { try Command.parse(["--restore-links", "account", "entity", "--file", "/tmp/copy"]) }
         #expect(try Command.parse(["--list-accounts"]).readOnly)
         #expect(try Command.parse(["--check"]).readOnly)
         #expect(try Command.parse(["--pause-account", "uuid"]) == .pauseAccount("uuid"))
@@ -17,7 +17,7 @@ struct CommandTests {
         #expect(try Command.parse(["--reauthorize-account", "uuid"]) == .reauthorizeAccount("uuid"))
         #expect(try Command.parse(["--add-account", "--name", "工作"]) == .addAccount("工作"))
         #expect(try Command.parse(["--rename-account", "uuid", "--name", "新名"]) == .renameAccount("uuid", "新名"))
-        #expect(try !Command.parse(["--diagnose"]).readOnly)
+        #expect(try Command.parse(["--diagnose"]).readOnly)
     }
 
     @Test(arguments: [["--unknown"], ["--pause-account"], ["--add-account", "--name"],

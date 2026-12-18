@@ -2,7 +2,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")" && pwd -P)"
-version="${1:-0.6.2-test}"
+version="${1:-0.8.0}"
 if [[ ! "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)([.-][A-Za-z0-9.-]+)?$ ]]; then
     echo "版本号格式不正确：$version" >&2
     exit 1
@@ -20,7 +20,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
 sources=("$root"/Sources/Core/*.swift "$root"/Sources/App/*.swift)
 for arch in arm64 x86_64; do
-    xcrun swiftc -O -module-cache-path "$build/module-cache" \
+    xcrun swiftc -O -whole-module-optimization -D ARCHIVE_ONLY -module-cache-path "$build/module-cache" \
         -target "$arch-apple-macos13.0" "${sources[@]}" -lsqlite3 -o "$build/WeChatFileSync-$arch"
 done
 xcrun lipo -create "$build/WeChatFileSync-arm64" "$build/WeChatFileSync-x86_64" \

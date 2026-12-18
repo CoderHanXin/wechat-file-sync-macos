@@ -1,6 +1,29 @@
 import Foundation
 import SQLite3
 
+private struct StoredRootIdentity: Codable {
+    let identity: Identity
+    let volumeUUID: UUID?
+
+    private enum CodingKeys: String, CodingKey { case volumeUUID }
+
+    init(_ root: ManagedRoot) {
+        identity = root.identity
+        volumeUUID = root.volumeUUID
+    }
+
+    init(from decoder: Decoder) throws {
+        identity = try Identity(from: decoder)
+        volumeUUID = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(UUID.self, forKey: .volumeUUID)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try identity.encode(to: encoder)
+        var metadata = encoder.container(keyedBy: CodingKeys.self)
+        try metadata.encodeIfPresent(volumeUUID, forKey: .volumeUUID)
+    }
+}
+
 /// One connection and writer lock are shared by all account stores.
 final class AccountRepository: SQLiteConnection {
     private let encoder = JSONEncoder()
@@ -37,7 +60,7 @@ final class AccountRepository: SQLiteConnection {
                 try execute("PRAGMA user_version = 2")
                 try migrationCheckpoint?(.beforeCommit)
             }
-        } else if version != 2 && !(allowContentSchema && (version == 3 || version == 4)) {
+        } else if version != 2 && !(allowContentSchema && (version == 3 || version == 4 || version == 5 || version == 6)) {
             throw SQLiteStoreError(description: "数据库版本 \(version) 需要迁移或不受支持，原数据库已保留；请停止后台后使用配置命令")
         }
         try rows("PRAGMA quick_check") {
@@ -81,9 +104,11 @@ final class AccountRepository: SQLiteConnection {
     func root() throws -> ManagedRoot? {
         var result: ManagedRoot?
         try rows("SELECT id,path,identity,bookmark FROM managed_roots") { row in
+            let record = try decode(StoredRootIdentity.self, from: blob(row, 2))
             result = ManagedRoot(id: string(row, 0), path: string(row, 1),
-                identity: try decode(Identity.self, from: blob(row, 2)),
-                bookmark: sqlite3_column_type(row, 3) == SQLITE_NULL ? nil : blob(row, 3))
+                identity: record.identity,
+                bookmark: sqlite3_column_type(row, 3) == SQLITE_NULL ? nil : blob(row, 3),
+                volumeUUID: record.volumeUUID)
         }
         return result
     }
@@ -98,12 +123,16 @@ final class AccountRepository: SQLiteConnection {
             guard current.id == root.id else { throw SyncError.message("管理根目录标识不一致") }
             let same = current.path == root.path && current.identity == root.identity
             guard try same || canChooseRoot() else { throw SyncError.message("已有账号或未完成配置，只能重新授权原管理根目录") }
-            try execute("UPDATE managed_roots SET path=?,identity=?,bookmark=? WHERE id=?", [
-                .text(root.path), .blob(try encoder.encode(root.identity)), root.bookmark.map(SQLValue.blob) ?? .null, .text(root.id)])
+            try updateRoot(root)
         } else {
             try execute("INSERT INTO managed_roots VALUES(?,?,?,?)", [
-                .text(root.id), .text(root.path), .blob(try encoder.encode(root.identity)), root.bookmark.map(SQLValue.blob) ?? .null])
+                .text(root.id), .text(root.path), .blob(try encoder.encode(StoredRootIdentity(root))), root.bookmark.map(SQLValue.blob) ?? .null])
         }
+    }
+
+    fileprivate func updateRoot(_ root: ManagedRoot) throws {
+        try execute("UPDATE managed_roots SET path=?,identity=?,bookmark=? WHERE id=?", [
+            .text(root.path), .blob(try encoder.encode(StoredRootIdentity(root))), root.bookmark.map(SQLValue.blob) ?? .null, .text(root.id)])
     }
 
     func accounts() throws -> [Account] {
@@ -290,6 +319,81 @@ final class AccountRepository: SQLiteConnection {
     func importLegacyJSON(_ state: SyncState, bookmarks: DirectoryBookmarks?) throws {
         guard try root() == nil, try accounts().isEmpty, try pendingSetups().isEmpty else { return }
         try transaction { try importState(state, bookmarks: bookmarks) }
+    }
+}
+
+extension AccountRepository {
+    /// Source and archive are on the same filesystem. Translate its old device
+    /// number throughout the database before any worker sees the refreshed root.
+    func rebindRootDevice(from previous: ManagedRoot, to updated: ManagedRoot) throws {
+        guard !readOnly, previous.id == updated.id, previous.path == updated.path,
+              previous.identity.device != updated.identity.device,
+              previous.identity.matchesAfterDeviceChange(updated.identity),
+              let oldDevice = Int64(exactly: previous.identity.device),
+              let newDevice = Int64(exactly: updated.identity.device),
+              let volume = updated.volumeUUID, previous.volumeUUID == nil || previous.volumeUUID == volume else {
+            throw SyncError.message("无法确认原保存磁盘卷，未更新目录身份")
+        }
+        let old = SQLValue.integer(oldDevice)
+        let new = SQLValue.integer(newDevice)
+        try transaction {
+            guard try root() == previous else { throw SyncError.message("保存位置配置已变化，请重新检查") }
+            var locations = [
+                ("accounts", "source_identity", "$.device"),
+                ("accounts", "archive_identity", "$.device"),
+                ("baseline", "identity", "$.device"),
+                ("transfers", "identity", "$.device"),
+                ("transfers", "observed_info", "$.identity.device"),
+                ("account_operations", "payload", "$.account.sourceIdentity.device"),
+                ("account_operations", "payload", "$.account.archiveIdentity.device"),
+                ("account_operations", "payload", "$.directoryIdentity.device")
+            ]
+            if try scalar("PRAGMA user_version") >= 3 {
+                locations += [
+                    ("entities", "payload", "$.identity.device"),
+                    ("entities", "payload", "$.info.identity.device"),
+                    ("sources", "payload", "$.receivedIdentity.device"),
+                    ("content_operations", "payload", "$.expected.identity.device"),
+                    ("content_operations", "payload", "$.installedIdentity.device")
+                ]
+            }
+            // A number previously attached to a different volume is ambiguous.
+            // Refuse to merge those identities into the one being recovered.
+            for (table, column, path) in locations {
+                let json = "CAST(\(column) AS TEXT)"
+                guard try scalar("SELECT EXISTS(SELECT 1 FROM \(table) WHERE json_extract(\(json), ?) = ?)", [.text(path), new]) == 0 else {
+                    throw SyncError.message("新设备号与历史文件记录冲突，未更新目录身份")
+                }
+            }
+            let pendingBaseline = "json_each(CAST(account_operations.payload AS TEXT), '$.baseline')"
+            guard try scalar("""
+                SELECT EXISTS(SELECT 1 FROM account_operations, \(pendingBaseline)
+                    WHERE json_extract(value, '$.device') = ?)
+                """, [new]) == 0 else {
+                throw SyncError.message("新设备号与历史文件记录冲突，未更新目录身份")
+            }
+
+            try execute("""
+                UPDATE accounts SET source_key = ? || substr(source_key, instr(source_key, ':'))
+                WHERE json_extract(CAST(source_identity AS TEXT), '$.device') = ?
+                """, [new, old])
+            for (table, column, path) in locations {
+                let json = "CAST(\(column) AS TEXT)"
+                try execute("""
+                    UPDATE \(table) SET \(column) = CAST(json_set(\(json), ?, ?) AS BLOB)
+                    WHERE json_extract(\(json), ?) = ?
+                    """, [.text(path), new, .text(path), old])
+            }
+            try execute("""
+                UPDATE account_operations SET payload = CAST(json_set(CAST(payload AS TEXT), '$.baseline', json((
+                    SELECT json_group_object(key, json(CASE WHEN json_extract(value, '$.device') = ?
+                        THEN json_set(value, '$.device', ?) ELSE value END))
+                    FROM \(pendingBaseline)
+                ))) AS BLOB)
+                WHERE EXISTS (SELECT 1 FROM \(pendingBaseline) WHERE json_extract(value, '$.device') = ?)
+                """, [old, new, old])
+            try updateRoot(updated)
+        }
     }
 }
 

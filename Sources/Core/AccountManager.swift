@@ -13,20 +13,42 @@ final class AccountManager {
 
     func configureRoot(_ url: URL, bookmark: Data?) throws {
         let directory = try canonicalDirectory(url)
-        guard let info = try readFileInfo(directory.path), info.directory else { throw SyncError.message("管理根目录不存在") }
-        if let existing = try repository.root() {
-            if try !repository.canChooseRoot() {
-                guard try canonicalDirectory(existing.url).path == directory.path, existing.identity == info.identity else {
-                    throw SyncError.message("已有账号或未完成配置，只能重新授权原管理根目录")
-                }
-                var updated = existing; updated.bookmark = bookmark
-                try repository.configureRoot(updated)
-            } else {
-                try repository.configureRoot(ManagedRoot(id: existing.id, path: directory.path, identity: info.identity, bookmark: bookmark))
-            }
-        } else {
-            try repository.configureRoot(ManagedRoot(id: "primary", path: directory.path, identity: info.identity, bookmark: bookmark))
+        let existing = try repository.root()
+        if let existing, try !repository.canChooseRoot() {
+            try updateAuthorizedRoot(directory, previous: existing, bookmark: bookmark, explicitSelection: bookmark != nil)
+            return
         }
+        guard let info = try readFileInfo(directory.path), info.directory else { throw SyncError.message("管理根目录不存在") }
+        try repository.configureRoot(ManagedRoot(id: existing?.id ?? "primary", path: directory.path,
+            identity: info.identity, bookmark: bookmark, volumeUUID: persistentVolumeUUID(directory)))
+    }
+
+    func refreshAuthorizedRoot(_ url: URL, previous: ManagedRoot) throws {
+        try updateAuthorizedRoot(canonicalDirectory(url), previous: previous, bookmark: previous.bookmark, explicitSelection: false)
+    }
+
+    private func updateAuthorizedRoot(_ directory: URL, previous: ManagedRoot, bookmark: Data?, explicitSelection: Bool) throws {
+        guard try canonicalDirectory(previous.url).path == directory.path,
+              let info = try readFileInfo(directory.path), info.directory else {
+            throw SyncError.message("请选择原保存文件夹，现有归档关联需要原位置")
+        }
+        let volume = persistentVolumeUUID(directory)
+        guard previous.volumeUUID == nil || previous.volumeUUID == volume else {
+            throw SyncError.message("保存文件夹所在磁盘卷已变化，请恢复原磁盘卷")
+        }
+        let updated = ManagedRoot(id: previous.id, path: previous.path, identity: info.identity,
+                                  bookmark: bookmark, volumeUUID: volume)
+        if previous.identity == updated.identity {
+            if previous != updated { try repository.configureRoot(updated) }
+            return
+        }
+        guard previous.identity.matchesAfterDeviceChange(updated.identity) else {
+            throw SyncError.message("保存文件夹与原目录的身份不同，请恢复原文件夹")
+        }
+        guard volume != nil, previous.volumeUUID != nil || explicitSelection else {
+            throw SyncError.message("保存位置的设备号已变化，请重新选择原保存文件夹以确认")
+        }
+        try repository.rebindRootDevice(from: previous, to: updated)
     }
 
     func validatedRoot() throws -> ManagedRoot {

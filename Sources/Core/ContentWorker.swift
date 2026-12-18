@@ -5,27 +5,29 @@ import Darwin
 final class ContentWorker {
     let store: ContentRepository
     let accountID: String
+    let intake: ReceiptIntake
     let settleSeconds: TimeInterval
     let clock: () -> Date
     let checkpoint: ((ContentCheckpoint) throws -> Void)?
     let transferCheckpoint: ((TransferCheckpoint) throws -> Void)?
-    private var nextRecoveryScan = Date.distantPast
+    var nextRecoveryScan = Date.distantPast
     let recoveryInterval: TimeInterval
-    private var observations: [String: Observation] = [:]
-    private var hashes: [String: ContentHashJob] = [:]
+    var observations: [String: Observation] = [:]
+    var hashes: [String: ContentHashJob] = [:]
     let hashBudget: Int
-    private(set) var report = ScanReport()
+    var report = ScanReport()
 
-    init(store: ContentRepository, accountID: String, settleSeconds: TimeInterval = 15,
+    init(store: ContentRepository, accountID: String, intake: ReceiptIntake = .weChat, settleSeconds: TimeInterval = 15,
          clock: @escaping () -> Date = Date.init, hashBudget: Int = 4 * 1024 * 1024, recoveryInterval: TimeInterval = 30,
          checkpoint: ((ContentCheckpoint) throws -> Void)? = nil,
          transferCheckpoint: ((TransferCheckpoint) throws -> Void)? = nil) {
+        self.intake = intake
         self.store = store; self.accountID = accountID; self.settleSeconds = settleSeconds
         self.clock = clock; self.checkpoint = checkpoint; self.transferCheckpoint = transferCheckpoint
         self.hashBudget = max(64 * 1024, hashBudget); self.recoveryInterval = recoveryInterval
     }
 
-    private func process(_ relative: String, _ body: () throws -> Void) throws {
+    func process(_ relative: String, _ body: () throws -> Void) throws {
         do { try body(); try store.recordIssue(accountID, relative: relative, message: nil) }
         catch let error as SyncError {
             if case .persistence = error { throw error }
@@ -34,7 +36,7 @@ final class ContentWorker {
         catch { try issue(relative, String(describing: error)) }
     }
 
-    private func issue(_ relative: String, _ message: String) throws {
+    func issue(_ relative: String, _ message: String) throws {
         report.issues.append(ScanIssue(relative: relative, message: message))
         try store.recordIssue(accountID, relative: relative, message: message)
         if var op = try store.operations(accountID).first(where: { $0.id == relative }) {
@@ -44,6 +46,7 @@ final class ContentWorker {
     }
 
     func scan(index: ManagedRootIndex? = nil, acceptNewFiles: Bool? = nil, lease: DirectoryLease? = nil) throws {
+        guard try !store.archiveOnly else { throw SyncError.persistence("旧同步流程不适用于 v6") }
         report = ScanReport()
         let account = try store.accounts.account(accountID)
         guard !account.removed else { observations = [:]; hashes = [:]; return }
@@ -53,6 +56,10 @@ final class ContentWorker {
         let before = index.enumerations
         defer { report.managedRootEnumerations = index.enumerations - before }
 
+        if try store.hardLinks {
+            try scanHardLinks(account: account, root: root.url, index: index, accept: acceptNewFiles ?? account.intakeEnabled, lease: lease)
+            return
+        }
         try recover(account: account, root: root.url, index: index)
         let pendingSources = Set(try store.operations(accountID).compactMap(\.sourceID))
         for var source in try store.sources(accountID) where !source.active && source.endReason == .toolCleaned && !pendingSources.contains(source.id) {

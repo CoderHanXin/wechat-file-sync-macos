@@ -9,12 +9,34 @@ final class ContentRepository {
     }()
     private let decoder = JSONDecoder()
 
-    init(url: URL, readOnly: Bool = false,
+    init(url: URL, readOnly: Bool = false, rollbackAccess: Bool = false,
          checkpoint: ((DatabaseMigrationCheckpoint) throws -> Void)? = nil,
          recoveryCheckpoint: ((DatabaseMigrationCheckpoint) throws -> Void)? = nil) throws {
         let existed = FileManager.default.fileExists(atPath: url.path)
+        #if ARCHIVE_ONLY
+        // A production v6 launch must not run an implicit v1–v4 or JSON migration.
+        if !readOnly {
+            if existed {
+                let probe = try SQLiteConnection(url:url, readOnly:true)
+                guard try probe.scalar("PRAGMA user_version") >= 4 else {
+                    throw SyncError.message("请先使用兼容版本完成历史配置迁移。")
+                }
+            } else if FileManager.default.fileExists(atPath:url.deletingLastPathComponent().appendingPathComponent("state.json").path) {
+                throw SyncError.message("检测到旧版配置，请先用兼容版本完成迁移。")
+            }
+        }
+        #endif
         accounts = try AccountRepository(url: url, readOnly: readOnly, allowContentSchema: true)
-        if !readOnly, try accounts.root() == nil {
+        if try accounts.scalar("PRAGMA user_version") >= 5 {
+            guard try accounts.scalar("SELECT count(*) FROM hard_upgrade") == 1 else {
+                throw SyncError.persistence("缺少硬链接升级记录，已停止")
+            }
+            if !readOnly, !rollbackAccess, (try accounts.scalar("SELECT count(*) FROM hard_upgrade WHERE plan IS NOT NULL")) > 0 {
+                throw SyncError.message("硬链接回退尚未结束，请先用原版本完成回退。")
+            }
+        }
+        #if !ARCHIVE_ONLY
+        if !readOnly, !rollbackAccess, try accounts.root() == nil {
             let support = url.deletingLastPathComponent()
             let json = support.appendingPathComponent("state.json")
             if FileManager.default.fileExists(atPath: json.path) {
@@ -28,6 +50,7 @@ final class ContentRepository {
                 try accounts.importLegacyJSON(state, bookmarks: bookmarks)
             }
         }
+        #endif
         if try accounts.scalar("PRAGMA user_version") == 2 {
             guard !readOnly else { throw SyncError.message("请先停止后台并迁移到 SQLite v3，只读查询不执行升级") }
             if existed {
@@ -98,6 +121,37 @@ final class ContentRepository {
         try validateForeignKeys()
     }
 
+    var hardLinks: Bool { get throws { try accounts.scalar("PRAGMA user_version") == 5 } }
+
+    // Upgrading the journal is independent of the per-account file migration. An older
+    // executable must reject this store before it can mistake a hard link for a new receipt.
+    func enableHardLinks(checkpoint: ((DatabaseMigrationCheckpoint) throws -> Void)? = nil) throws {
+        guard try !hardLinks else { return }
+        guard !accounts.readOnly, try accounts.scalar("PRAGMA user_version") == 4,
+              try accounts.scalar("SELECT count(*) FROM content_operations") == 0,
+              try accounts.scalar("SELECT count(*) FROM transfers") == 0 else {
+            throw SyncError.message("请先用原版本完成在途操作，再升级硬链接。")
+        }
+        let url = accounts.url.deletingLastPathComponent().appendingPathComponent("state.v4-backup-\(UUID().uuidString).sqlite")
+        try accounts.backup(to: url)
+        let backup = try MigrationBackup(verified: url, version: 4)
+        try checkpoint?(.backupCreated)
+        try backup.validate(in: url.deletingLastPathComponent(), version: 4)
+        try accounts.transaction {
+            for account in try accounts.accounts() {
+                _ = try sources(account.id)
+                _ = try entities(account.id)
+            }
+            try validateForeignKeys()
+            try accounts.execute("CREATE TABLE hard_upgrade(backup BLOB NOT NULL, plan BLOB)")
+            try accounts.execute("INSERT INTO hard_upgrade(backup) VALUES(?)", [.blob(try encoder.encode(backup))])
+            try accounts.execute("CREATE TABLE hard_prior AS SELECT * FROM content_issues WHERE instr(message,'硬链接') > 0")
+            try accounts.execute("CREATE UNIQUE INDEX hard_prior_names ON hard_prior(account_id,relative)")
+            try accounts.execute("PRAGMA user_version=5")
+            try checkpoint?(.beforeCommit)
+        }
+    }
+
     private func schema() throws {
         try accounts.execute("""
             CREATE TABLE entities(account_id TEXT NOT NULL REFERENCES accounts(id), id TEXT NOT NULL,
@@ -137,9 +191,9 @@ final class ContentRepository {
         catch { throw SyncError.persistence("内容记录无法解码，原数据已保留") }
     }
 
-    func entities(_ account: String) throws -> [ContentEntity] {
+    func entities(_ account: String, matching clause: String = "ORDER BY rowid", _ values: [SQLValue] = []) throws -> [ContentEntity] {
         var result: [ContentEntity] = []
-        try accounts.rows("SELECT id,relative,payload FROM entities WHERE account_id=? ORDER BY rowid", [.text(account)]) {
+        try accounts.rows("SELECT id,relative,payload FROM entities WHERE account_id=? " + clause, [.text(account)] + values) {
             let entity = try decode(ContentEntity.self, accounts.blob($0, 2))
             guard entity.accountID == account, entity.id == accounts.string($0, 0), entity.relative == accounts.string($0, 1), validRelativePath(entity.relative) else {
                 throw SyncError.persistence("实体身份或路径记录不一致")
@@ -149,9 +203,9 @@ final class ContentRepository {
         return result
     }
 
-    func sources(_ account: String) throws -> [ContentSource] {
+    func sources(_ account: String, matching clause: String = "ORDER BY rowid", _ values: [SQLValue] = []) throws -> [ContentSource] {
         var result: [ContentSource] = []
-        try accounts.rows("SELECT id,relative,entity_id,active,payload FROM sources WHERE account_id=? ORDER BY rowid", [.text(account)]) {
+        try accounts.rows("SELECT id,relative,entity_id,active,payload FROM sources WHERE account_id=? " + clause, [.text(account)] + values) {
             let source = try decode(ContentSource.self, accounts.blob($0, 4))
             guard source.accountID == account, source.id == accounts.string($0, 0), source.relative == accounts.string($0, 1),
                   source.entityID == accounts.string($0, 2), source.active == (sqlite3_column_int($0, 3) == 1),
@@ -169,6 +223,7 @@ final class ContentRepository {
             let op = try decode(ContentOperation.self, accounts.blob($0, 3))
             let sourceID = sqlite3_column_type($0, 2) == SQLITE_NULL ? nil : accounts.string($0, 2)
             guard op.accountID == account, op.id == accounts.string($0, 0), op.entityID == accounts.string($0, 1), op.sourceID == sourceID,
+                  (op.members ?? []).allSatisfy(validRelativePath),
                   (op.linkTargets ?? []).allSatisfy(validRelativePath),
                   op.temporary.hasPrefix(temporaryPrefix), !op.temporary.contains("/"), !op.temporary.contains("\0") else {
                 throw SyncError.persistence("内容操作记录不一致")
@@ -198,7 +253,7 @@ final class ContentRepository {
 
     func put(_ op: ContentOperation) throws {
         try accounts.execute("""
-            INSERT INTO content_operations VALUES(?,?,?,?,?) ON CONFLICT(account_id,id) DO UPDATE SET payload=excluded.payload
+            INSERT INTO content_operations VALUES(?,?,?,?,?) ON CONFLICT(account_id,id) DO UPDATE SET source_id=excluded.source_id,payload=excluded.payload
                 WHERE content_operations.payload != excluded.payload
             """, [.text(op.accountID), .text(op.id), .text(op.entityID), op.sourceID.map(SQLValue.text) ?? .null, .blob(try encoder.encode(op))])
     }
@@ -215,7 +270,7 @@ final class ContentRepository {
     }
 
     func setReadOnly(_ account: String, _ enabled: Bool) throws {
-        guard try !accounts.account(account).removed else { throw SyncError.message("账号已移除") }
+        guard try !archiveOnly, try !accounts.account(account).removed else { throw SyncError.message("账号已移除") }
         try atomic {
             try accounts.execute("INSERT INTO account_settings VALUES(?,?) ON CONFLICT(account_id) DO UPDATE SET read_only=excluded.read_only",
                                  [.text(account), .integer(enabled ? 1 : 0)])

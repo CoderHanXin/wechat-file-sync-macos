@@ -29,7 +29,13 @@ func allFiles(_ source: URL) throws -> [String: FileInfo] {
     try fileEntries(source, includingLinks: false)
 }
 
-func fileEntries(_ source: URL, includingLinks: Bool) throws -> [String: FileInfo] {
+// User renames may give an archive a normally skipped name. Loss confirmation
+// must consider every regular file, including hidden and formerly reserved names.
+func archiveInventory(_ source: URL) throws -> [String: FileInfo] {
+    try fileEntries(source, includingLinks:false, includeReserved:true)
+}
+
+func fileEntries(_ source: URL, includingLinks: Bool, includeReserved: Bool = false) throws -> [String: FileInfo] {
     var walkError: Error?
     guard let resolved = realpath(source.path, nil) else {
         throw SyncError.system("解析文件目录", errno)
@@ -47,12 +53,13 @@ func fileEntries(_ source: URL, includingLinks: Bool) throws -> [String: FileInf
         let url = nativeURL as URL
         guard url.path.hasPrefix(prefix) else { continue }
         let name = url.lastPathComponent
-        if name == ".DS_Store" || name.hasPrefix(temporaryPrefix) {
+        if !includeReserved && (name == ".DS_Store" || name.hasPrefix(temporaryPrefix)) {
             if try readFileInfo(url.path)?.directory == true { enumerator.skipDescendants() }
             continue
         }
         guard let info = try readFileInfo(url.path) else { continue }
-        if info.symbolicLink { enumerator.skipDescendants() }
+        // The URL enumerator does not descend through symlinks. Calling
+        // skipDescendants on a non-directory can skip a sibling month instead.
         guard info.regular || (includingLinks && info.symbolicLink) else { continue }
         files[String(url.path.dropFirst(prefix.count))] = info
     }

@@ -4,13 +4,14 @@ enum ApplicationSyncStatus: Equatable {
     case waiting, idle, processing, paused, retrying, needsAttention, savingLocationUnavailable
 }
 
-struct ApplicationSnapshot {
+struct ApplicationSnapshot: Equatable {
     let root: ManagedRoot?
     let canChooseRoot: Bool
     let accounts: [Account]
     let readOnly: [String: Bool]
     let recoverable: [String: [ContentEntity]]
     let message: String
+    var restorableArchives: [String: [ContentEntity]] = [:]
     var unavailableSources: Set<String> = []
     var syncStatus: ApplicationSyncStatus = .waiting
     var accountIssues: [String: String] = [:]
@@ -24,6 +25,7 @@ final class ApplicationSession {
     private let lock: ProcessLock
     private let rootAuthorization: (ManagedRoot) throws -> DirectoryLease
     private let sourceAuthorization: (Account) throws -> DirectoryLease
+    private let intake: ReceiptIntake
     private let settleSeconds: TimeInterval
     private var lease: DirectoryLease?
     private var coordinator: ContentCoordinator?
@@ -34,13 +36,35 @@ final class ApplicationSession {
     private(set) var message = "尚未检查目录"
 
     init(database: URL, rootAuthorization: @escaping (ManagedRoot) throws -> DirectoryLease,
-         sourceAuthorization: @escaping (Account) throws -> DirectoryLease, settleSeconds: TimeInterval = 15) throws {
+         sourceAuthorization: @escaping (Account) throws -> DirectoryLease, intake: ReceiptIntake = .weChat,
+         settleSeconds: TimeInterval = 15) throws {
         try FileManager.default.createDirectory(at: database.deletingLastPathComponent(), withIntermediateDirectories: true)
         lock = try ProcessLock(url: database.deletingLastPathComponent().appendingPathComponent("sync.lock"))
         store = try ContentRepository(url: database)
         self.rootAuthorization = rootAuthorization; self.sourceAuthorization = sourceAuthorization
+        self.intake = intake
         self.settleSeconds = settleSeconds
     }
+
+    /// Called before the desktop timer is created, even for a paused account.
+    func prepareHardLinks(confirm: (Int, Int) -> Bool) throws {
+        guard try !store.hardLinks else { return }
+        let accounts = try store.accounts.accounts()
+        if !accounts.isEmpty {
+            var legacy = 0, failed = 0
+            for account in accounts where !account.removed {
+                legacy += try store.sources(account.id).filter { $0.active && $0.status == .linked }.count
+                failed += try store.issues(account.id).filter { $0.message.contains("硬链接") }.count
+            }
+            guard confirm(legacy, failed) else {
+                throw SyncError.message("升级已取消，同步未启动。重新打开应用可以再次选择。")
+            }
+        }
+        try store.enableHardLinks()
+    }
+
+    var due: Bool { !halted && (coordinator?.due ?? true) }
+    func wake() { coordinator?.wake() }
 
     func scan() throws {
         guard !halted else { return }
@@ -48,9 +72,13 @@ final class ApplicationSession {
         do {
             guard let root = try store.accounts.root() else { message = "先添加微信账号，再选择文件保存位置"; return }
             failureStatus = .savingLocationUnavailable
-            if lease == nil { lease = try rootAuthorization(root) }
-            guard let lease, try canonicalDirectory(lease.url).path == canonicalDirectory(root.url).path,
-                  try readFileInfo(lease.url.path)?.identity == root.identity else { throw SyncError.message("管理根目录授权不匹配") }
+            if let lease {
+                let directory = try canonicalDirectory(lease.url)
+                guard try directory.path == canonicalDirectory(root.url).path,
+                      try readFileInfo(directory.path)?.identity == root.identity else { throw SyncError.message("管理根目录授权不匹配") }
+            } else {
+                lease = try authorizedRootAccess(root)
+            }
             failureStatus = .needsAttention
             let manager = AccountManager(repository: store.accounts)
             var setupErrors: [String] = []
@@ -65,7 +93,7 @@ final class ApplicationSession {
                     setupErrors.append("\(setup.account.name)：\(error)")
                 } catch { setupErrors.append("\(setup.account.name)：\(error)") }
             }
-            if coordinator == nil { coordinator = ContentCoordinator(store: store, settleSeconds: settleSeconds, authorize: sourceAuthorization) }
+            if coordinator == nil { coordinator = ContentCoordinator(store: store, intake: intake, settleSeconds: settleSeconds, authorize: sourceAuthorization) }
             let report = try coordinator!.scan()
             unavailableSources = Set(report.accounts.filter(\.sourceUnavailable).map(\.accountID))
             let accountMessages = report.accounts.map { result in
@@ -85,7 +113,7 @@ final class ApplicationSession {
                 message = "请添加微信账号"
             } else if report.accounts.allSatisfy(\.paused) {
                 syncStatus = .paused
-                message = "新文件同步已暂停，已有链接仍会维护。"
+                message = "新文件同步已暂停，重新开启后会补同步。"
             } else if report.accounts.contains(where: { $0.report?.hasPendingIntake == true }) {
                 syncStatus = .processing
                 message = "已发现新文件，正在等待写入完成、校验或保存。"
@@ -143,22 +171,37 @@ final class ApplicationSession {
 
     func savedRootAccess() throws -> DirectoryLease {
         guard let root = try store.accounts.root() else { throw SyncError.message("请先选择文件保存位置") }
-        return try rootAuthorization(root)
+        return try authorizedRootAccess(root)
+    }
+
+    private func authorizedRootAccess(_ root: ManagedRoot) throws -> DirectoryLease {
+        let access = try rootAuthorization(root)
+        try AccountManager(repository: store.accounts).refreshAuthorizedRoot(access.url, previous: root)
+        return access
     }
 
     func snapshot() throws -> ApplicationSnapshot {
         let accounts = try store.accounts.accounts()
         var defaults: [String: Bool] = [:]
         var lost: [String: [ContentEntity]] = [:]
+        var archives: [String: [ContentEntity]] = [:]
+        let archiveOnly = try store.archiveOnly
         for account in accounts {
+            if archiveOnly {
+                archives[account.id] = try store.restorable(account.id)
+                continue
+            }
             defaults[account.id] = try store.readOnlyDefault(account.id)
             let sources = try store.sources(account.id)
-            lost[account.id] = try store.entities(account.id).filter { entity in
+            let entities = try store.entities(account.id)
+            let surviving = Set(sources.filter { $0.active && $0.status == .linked && $0.hardLinked == true }.map(\.entityID))
+            archives[account.id] = entities.filter { ($0.status == .missing || $0.status == .conflict) && surviving.contains($0.id) }
+            lost[account.id] = entities.filter { entity in
                 sources.contains { $0.entityID == entity.id && !$0.active && $0.endReason != .external && $0.endReason != .reused }
             }
         }
         return ApplicationSnapshot(root: try store.accounts.root(), canChooseRoot: try store.accounts.canChooseRoot(),
             accounts: accounts, readOnly: defaults, recoverable: lost, message: message,
-            unavailableSources: unavailableSources, syncStatus: syncStatus, accountIssues: accountIssues)
+            restorableArchives: archives, unavailableSources: unavailableSources, syncStatus: syncStatus, accountIssues: accountIssues)
     }
 }

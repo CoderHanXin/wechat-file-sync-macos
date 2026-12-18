@@ -17,7 +17,8 @@ final class ReadOnlyPolicy {
         let root = try AccountManager(repository: store.accounts).validatedRoot()
         guard try checkedFile(root.url, relative: entity.relative).path == url.path else { throw SyncError.message("权限位置与实体记录不一致") }
         let file = try OpenedContent(url, identity: entity.identity, scope: root.url)
-        try file.validatePermissionSupport()
+        let count = try store.hardLinks ? store.verifiedLinks(entity, at: url) : 1
+        try file.validatePermissionSupport(knownLinks: count)
         let current = UInt16(file.info.mode & 0o7777)
         if operation == nil {
             if protect, entity.protectionBefore != nil, entity.protectionAfter == current { return }

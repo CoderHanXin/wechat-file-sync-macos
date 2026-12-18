@@ -2,15 +2,13 @@ import Foundation
 
 func runContentCommand(_ command: Command, store: ContentRepository) throws {
     switch command {
-    case .setReadOnly(let id, let enabled): try store.setReadOnly(id, enabled)
     case .listFileIssues(let selected):
         if let selected { _ = try store.accounts.account(selected) }
         for account in try store.accounts.accounts() where selected == nil || account.id == selected {
-            print("账号 \(account.id) \(account.name)：新建实体默认只读=\(try store.readOnlyDefault(account.id))")
+            print("账号 \(account.id) \(account.name)")
             for issue in try store.issues(account.id) { print("需要检查 \(issue.relative)：\(issue.message)") }
             for entity in try store.entities(account.id) {
-                let permission = entity.info.map { String($0.mode & 0o7777, radix: 8) } ?? "未知"
-                print("实体 \(entity.id) [\(entity.status.rawValue)] \(entity.relative)，记录权限=\(permission)（实时状态需检查）")
+                print("实体 \(entity.id) [\(entity.status.rawValue)] \(entity.relative)")
             }
             for source in try store.sources(account.id) where source.status != .linked {
                 print("来源 \(source.id) [\(source.status.rawValue)/\(source.endReason?.rawValue ?? "unknown")] \(source.relative)")
@@ -19,54 +17,6 @@ func runContentCommand(_ command: Command, store: ContentRepository) throws {
                 print("操作 \(op.id) \(op.kind.rawValue)/\(op.phase.rawValue)，临时名 \(op.temporary)，\(op.error ?? "待恢复")")
             }
         }
-    case .applyReadOnly(let id, let enabled):
-        guard try !store.accounts.account(id).removed else { throw SyncError.message("请先显式恢复账号") }
-        let lease = try rootLease(store.accounts)
-        defer { withExtendedLifetime(lease) {} }
-        let root = try AccountManager(repository: store.accounts).validatedRoot()
-        let index = ManagedRootIndex(root: root.url)
-        var failures = 0
-        for entity in try store.entities(id) where entity.status != .missing && entity.status != .pending && entity.status != .conflict {
-            let pendingPermission = try store.operations(id).contains { $0.entityID == entity.id && $0.kind == .permission }
-            if !enabled && entity.protectionBefore == nil && !pendingPermission {
-                print("保持原权限：\(entity.relative)（没有本工具移除写位的记录）")
-                continue
-            }
-            do {
-                var entity = entity
-                if try readFileInfo(root.url.appendingPathComponent(entity.relative).path)?.identity != entity.identity,
-                   let moved = try index.find(entity.identity) { entity.relative = moved; try store.atomic { try store.put(entity) } }
-                try ReadOnlyPolicy(store: store).apply(entity, at: checkedFile(root.url, relative: entity.relative), protect: enabled)
-                print("权限已核对：\(entity.relative)")
-            } catch let error as SQLiteStoreError { throw SyncError.persistenceFailure(error) }
-            catch let error as SyncError {
-                if case .persistence = error { throw error }
-                failures += 1; print("权限未完成：\(entity.relative)：\(error)")
-            }
-        }
-        if failures > 0 { throw SyncError.message("\(failures) 个实体权限需要检查") }
-    case .restoreLinks(let accountID, let entityID, let path):
-        let account = try store.accounts.account(accountID)
-        let root = try rootLease(store.accounts)
-        let source = try sourceScope(account)
-        defer { withExtendedLifetime((root, source)) {} }
-        let recovery = LinkRecovery(store: store)
-        let preview = try recovery.preview(accountID: accountID, entityID: entityID, file: URL(fileURLWithPath: path).standardizedFileURL)
-        print("账号：\(account.name)\n原位置：\(preview.original.relative)\n所选文件：\(preview.candidate.path)（\(preview.info.size) 字节）")
-        for choice in preview.choices {
-            print("\(choice.source.id) \(choice.source.originalName) · \(choice.source.relative)：\(choice.skipReason ?? choice.comparison)")
-        }
-        let available = Set(preview.choices.filter { $0.skipReason == nil }.map { $0.source.id })
-        guard !available.isEmpty else { print("没有可恢复的来源"); return }
-        print("选择来源 ID（逗号分隔，回车选择全部可恢复来源）：")
-        guard let selection = readLine() else { print("已取消"); return }
-        let ids = selection.isEmpty ? available : Set(selection.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
-        guard ids.isSubset(of: available), !ids.isEmpty else { throw SyncError.message("来源选择无效") }
-        print("将把 \(ids.count) 条旧微信链接关联到所选文件。输入 RESTORE 确认；其他输入取消：")
-        guard readLine() == "RESTORE" else { print("已取消"); return }
-        let issues = try recovery.apply(preview, sourceIDs: ids)
-        for issue in issues { print("未完成 \(issue.relative)：\(issue.message)") }
-        print("恢复完成 \(ids.count - issues.count) 条，未完成 \(issues.count) 条；不保证微信历史消息仍可用。")
     case .recoverOperations(let selected):
         if let selected { _ = try store.accounts.account(selected) }
         let root = try rootLease(store.accounts)
@@ -84,3 +34,52 @@ func runContentCommand(_ command: Command, store: ContentRepository) throws {
     default: throw SyncError.message("不是内容管理命令")
     }
 }
+
+func rollbackV5(database: URL, preview: Bool) throws {
+    let lock = try ProcessLock(url: database.deletingLastPathComponent().appendingPathComponent("sync.lock"))
+    defer { withExtendedLifetime(lock) {} }
+    let reader = try ContentRepository(url: database, readOnly: true)
+    try reader.verifyArchiveRollback()
+    print("可回退到 v5。保留最新关联，移除缺失计时，不修改文件。旧版重启后将恢复旧版同步规则。")
+    if preview { return }
+    print("输入 ROLLBACK 确认回退数据库")
+    guard readLine() == "ROLLBACK" else { return }
+    try ContentRepository(url: database).rollbackArchive()
+    print("数据库已回退至 v5，请使用 0.7.1。")
+}
+
+#if !ARCHIVE_ONLY
+/// Both paths inspect v5 in read-only mode before opening a writer. Never create or
+/// upgrade a database while handling a rollback request.
+func runHardLinkRollback(database: URL, preview: Bool,
+                         authorizeRoot: (ManagedRoot) throws -> DirectoryLease = securityScope,
+                         authorizeSource: (Account) throws -> DirectoryLease = sourceScope,
+                         confirm: () -> Bool = { readLine() == "ROLLBACK" }) throws {
+    let lock = try ProcessLock(url: database.deletingLastPathComponent().appendingPathComponent("sync.lock"))
+    defer { withExtendedLifetime(lock) {} }
+    let reader = try ContentRepository(url: database, readOnly: true)
+    guard try reader.hardLinks, let root = try reader.accounts.root() else { throw SyncError.message("没有可回退的 v5 状态库") }
+    let rootAccess = try authorizeRoot(root)
+    try root.validateAccess(to: rootAccess.url)
+    var grants = [rootAccess]
+    defer { withExtendedLifetime(grants) {} }
+    for account in try reader.accounts.accounts() where !account.removed {
+        if try reader.sources(account.id).contains(where: { $0.active && $0.hardLinked == true }) {
+            let grant = try authorizeSource(account)
+            guard try canonicalDirectory(grant.url).path == account.source else { throw SyncError.message("来源授权不匹配") }
+            grants.append(grant)
+        }
+    }
+    let summary = try HardLinkRollback(store: reader).preview()
+    print("回退范围：软链接 \(summary.symlinks) 条，撤销未变动的报错组归档 \(summary.repairs) 组。继续中断回退：\(summary.resuming)")
+    if preview { return }
+    print("请先退出微信并停止文件操作。回退会将微信硬链接改回软链接，保留新增同步记录，并撤销上述报错组的新增归档及只读设置。输入 ROLLBACK 确认：")
+    guard confirm() else { print("未执行回退"); return }
+    let writer = try ContentRepository(url: database, rollbackAccess: true)
+    let rollback = HardLinkRollback(store: writer)
+    guard try rollback.preview() == summary else { throw SyncError.message("回退范围变化，请重新预检") }
+    try rollback.run()
+    print("回退完成，已核验 v4 文件关联和数据库外键。请使用兼容 v4 的旧版本。")
+}
+
+#endif

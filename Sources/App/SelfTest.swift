@@ -1,159 +1,100 @@
-import Foundation
 import Darwin
+import Foundation
 
+/// Always create a private, disposable account. Never request existing grants or app state.
 func selfTest() throws {
-    let expectedRoot = try expectedWeChatRoot()
-    let validAccount = expectedRoot.appendingPathComponent("example-account/msg/file", isDirectory: true)
-    let invalidAccount = expectedRoot.appendingPathComponent("example-account/msg/video", isDirectory: true)
-    guard try isWeChatFileDirectory(validAccount), try !isWeChatFileDirectory(invalidAccount) else {
-        throw SyncError.message("微信账号目录识别测试失败")
-    }
-    let root = try canonicalDirectory(FileManager.default.temporaryDirectory).appendingPathComponent("wechat-sync-" + UUID().uuidString)
-    let source = root.appendingPathComponent("file", isDirectory: true)
-    let month = source.appendingPathComponent("2026-11", isDirectory: true)
-    let sharedRoot = root.appendingPathComponent("CustomArchive", isDirectory: true)
-    try FileManager.default.createDirectory(at: month, withIntermediateDirectories: true)
-    try FileManager.default.createDirectory(at: sharedRoot, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let old = month.appendingPathComponent("old.txt")
-    try Data("old".utf8).write(to: old)
-    let stateURL = root.appendingPathComponent("state.sqlite")
-    let repository = try AccountRepository(url: stateURL)
-    let manager = AccountManager(repository: repository)
-    try manager.configureRoot(sharedRoot, bookmark: nil)
-    let account = try manager.add(source: source, name: "测试账号", bookmark: nil)
-    let managedRoot = sharedRoot.appendingPathComponent(account.archiveRelative)
-    func newWorker() throws -> SyncWorker {
-        try SyncWorker(store: AccountStateStore(repository: repository, accountID: account.id),
-                       archiveRelative: account.archiveRelative, archiveIdentity: account.archiveIdentity, settleSeconds: 0)
-    }
-    let worker = try newWorker()
-    let incoming = month.appendingPathComponent("new.txt")
-    try Data("new".utf8).write(to: incoming)
-    try worker.scan()
-    try worker.scan()
-    let target = managedRoot.appendingPathComponent("new.txt")
-    guard linkTarget(incoming.path) == target.path,
-          try String(contentsOf: target, encoding: .utf8) == "new",
-          fileInfo(old.path)?.regular == true else {
-        throw SyncError.message("新文件或历史文件测试失败")
-    }
-    let restartedWorker = try newWorker()
-    try FileManager.default.removeItem(at: target)
-    try restartedWorker.scan()
-    guard fileInfo(incoming.path) == nil, fileInfo(old.path)?.regular == true else {
-        throw SyncError.message("删除同步测试失败")
-    }
-    let existingTarget = managedRoot.appendingPathComponent("same.txt")
-    let collision = month.appendingPathComponent("same.txt")
-    try Data("unrelated".utf8).write(to: existingTarget)
-    try Data("wechat".utf8).write(to: collision)
-    try restartedWorker.scan()
-    try restartedWorker.scan()
-    let alternate = managedRoot.appendingPathComponent("same (微信 2).txt")
-    guard try String(contentsOf: existingTarget, encoding: .utf8) == "unrelated",
-          try String(contentsOf: alternate, encoding: .utf8) == "wechat",
-          linkTarget(collision.path) == alternate.path else {
-        throw SyncError.message("同名文件测试失败")
-    }
-    let subfolder = managedRoot.appendingPathComponent("分类", isDirectory: true)
-    try FileManager.default.createDirectory(at: subfolder, withIntermediateDirectories: true)
-    let renamed = subfolder.appendingPathComponent("renamed.txt")
-    try FileManager.default.moveItem(at: alternate, to: renamed)
-    try restartedWorker.scan()
-    guard linkTarget(collision.path) == renamed.path,
-          try String(contentsOf: collision, encoding: .utf8) == "wechat" else {
-        throw SyncError.message("归档文件改名或移动测试失败")
-    }
-    try FileManager.default.removeItem(at: renamed)
-    try restartedWorker.scan()
-    guard fileInfo(collision.path) == nil else {
-        throw SyncError.message("改名后的删除同步测试失败")
-    }
-    let oldMoved = month.appendingPathComponent("old-renamed.txt")
-    try FileManager.default.moveItem(at: old, to: oldMoved)
-    try restartedWorker.scan()
-    try restartedWorker.scan()
-    guard fileInfo(oldMoved.path)?.regular == true,
-          fileInfo(managedRoot.appendingPathComponent("old-renamed.txt").path) == nil else {
-        throw SyncError.message("已有文件移动测试失败")
-    }
-    let recovery = month.appendingPathComponent("recovery.txt")
-    let recoveryTarget = managedRoot.appendingPathComponent("recovery.txt")
-    let recoveryTemporary = month.appendingPathComponent(temporaryPrefix + "recovery")
-    try Data("recovery".utf8).write(to: recovery)
-    guard let recoveryInfo = fileInfo(recovery.path) else {
-        throw SyncError.message("恢复测试文件不存在")
-    }
-    restartedWorker.state.transfers["2026-11/recovery.txt"] = Transfer(
-        destination: try relativePath(recoveryTarget, in: sharedRoot), temporary: recoveryTemporary.lastPathComponent,
-        identity: recoveryInfo.identity, phase: .planned)
-    try restartedWorker.save()
-    try systemCall(symlink(recoveryTarget.path, recoveryTemporary.path), "创建恢复测试链接")
-    try systemCall(renamex_np(recovery.path, recoveryTarget.path, UInt32(RENAME_EXCL)), "移动恢复测试文件")
-    let recoveredWorker = try newWorker()
-    try recoveredWorker.scan()
-    guard linkTarget(recovery.path) == recoveryTarget.path,
-          try String(contentsOf: recovery, encoding: .utf8) == "recovery" else {
-        throw SyncError.message("中断恢复测试失败")
-    }
-    try FileManager.default.removeItem(at: recoveryTarget)
-    try recoveredWorker.scan()
-    guard fileInfo(recovery.path) == nil else {
-        throw SyncError.message("恢复后的删除同步测试失败")
-    }
-    let secondSource = root.appendingPathComponent("second-account/msg/file")
-    try FileManager.default.createDirectory(at: secondSource, withIntermediateDirectories: true)
-    let second = try manager.add(source: secondSource, name: "第二账号", bookmark: nil)
-    let secondFile = secondSource.appendingPathComponent("same.txt")
-    try Data("second".utf8).write(to: secondFile)
-    let coordinator = SyncCoordinator(repository: repository, settleSeconds: 0) { DirectoryLease(url: $0.sourceURL) }
-    _ = try coordinator.scan()
-    _ = try coordinator.scan()
-    guard linkTarget(secondFile.path) == sharedRoot.appendingPathComponent(second.archiveRelative + "/same.txt").path,
-          try repository.accounts().count == 2 else { throw SyncError.message("多账号隔离测试失败") }
-    try contentSelfTest()
-    print("M4 临时样本自测通过")
-}
-
-private func contentSelfTest() throws {
-    let temp = try canonicalDirectory(FileManager.default.temporaryDirectory).appendingPathComponent("wechat-content-smoke-" + UUID().uuidString)
-    try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: temp) }
-    let source = temp.appendingPathComponent("source")
-    let root = temp.appendingPathComponent("自定义资料")
-    for url in [source, root] { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
-    let store = try ContentRepository(url: temp.appendingPathComponent("state.sqlite"))
+    let fm = FileManager.default
+    let dir = try canonicalDirectory(fm.temporaryDirectory).appendingPathComponent("archive-test-" + UUID().uuidString)
+    try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: dir) }
+    let root = dir.appendingPathComponent("root")
+    let inbox = dir.appendingPathComponent("xwechat_files/sample/msg/file")
+    let month = inbox.appendingPathComponent("2026-01")
+    for u in [root, month] { try fm.createDirectory(at: u, withIntermediateDirectories: true) }
+    let store = try ContentRepository(url: dir.appendingPathComponent("test.sqlite"))
+    try store.enableHardLinks()
     let manager = AccountManager(repository: store.accounts)
     try manager.configureRoot(root, bookmark: nil)
-    let account = try manager.add(source: source, name: "测试", bookmark: nil)
-    let first = source.appendingPathComponent("first.txt"), second = source.appendingPathComponent("forward.pdf")
-    try Data("content".utf8).write(to: first)
-    try Data("content".utf8).write(to: second)
-    let worker = ContentWorker(store: store, accountID: account.id, settleSeconds: 0, recoveryInterval: 0)
-    try worker.scan(); try worker.scan()
-    guard let target = linkTarget(first.path), target == linkTarget(second.path),
-          try store.entities(account.id).count == 1, try store.sources(account.id).count == 2,
-          let info = try readFileInfo(target), info.mode & 0o222 == 0 else { throw SyncError.message("M3 去重或只读自测失败：\(worker.report.issues)") }
-    let moved = root.appendingPathComponent("整理后.txt")
-    try FileManager.default.moveItem(atPath: target, toPath: moved.path)
-    try worker.scan()
-    guard linkTarget(first.path) == moved.path, linkTarget(second.path) == moved.path else { throw SyncError.message("多来源改名自测失败") }
-    let outside = temp.appendingPathComponent("暂时移出.txt")
-    try FileManager.default.moveItem(at: moved, to: outside)
-    try worker.scan()
-    guard try store.sources(account.id).count == 2, try store.entities(account.id).first?.status == .missing,
-          fileInfo(first.path) == nil, fileInfo(second.path) == nil else { throw SyncError.message("多来源失联记录自测失败") }
-    try FileManager.default.moveItem(at: outside, to: moved)
-    try worker.scan()
-    guard linkTarget(first.path) == moved.path, linkTarget(second.path) == moved.path else { throw SyncError.message("原身份自动恢复自测失败") }
-    try FileManager.default.moveItem(at: moved, to: outside)
-    try worker.scan()
-    let copy = root.appendingPathComponent("用户选中的副本.txt")
-    try Data("content".utf8).write(to: copy)
-    guard let entity = try store.entities(account.id).first else { throw SyncError.message("恢复实体缺失") }
-    let recovery = LinkRecovery(store: store)
-    let preview = try recovery.preview(accountID: account.id, entityID: entity.id, file: copy)
-    guard fileInfo(first.path) == nil, try recovery.apply(preview).isEmpty,
-          linkTarget(first.path) == copy.path, linkTarget(second.path) == copy.path else { throw SyncError.message("副本恢复自测失败") }
+    let account = try manager.add(source: inbox, name: "隔离验证", bookmark: nil)
+    try store.enableArchive()
+    let archive = root.appendingPathComponent(account.archiveRelative)
+    let file = month.appendingPathComponent("sample.txt")
+    let alias = month.appendingPathComponent("forward.txt")
+    let other = month.appendingPathComponent("other.txt")
+    let data = Data("same".utf8)
+    try data.write(to: file)
+    try data.write(to: other)
+    try systemCall(link(file.path, alias.path), "构建模拟转发样本")
+    let original = try readFileInfo(file.path)
+    let marker = try OpenedContent.quarantineNoFollow(file)
+    let agent = marker.flatMap { String(data: $0, encoding: .utf8) }?.components(separatedBy: ";").dropFirst(2).first
+    if let agent, !agent.isEmpty {
+        guard !ReceiptIntake.weChat.acceptsOrigin(marker) else { throw SyncError.message("未过滤本机来源") }
+    }
+    // macOS supplies the sandbox writer's agent. Do not edit quarantine to simulate WeChat.
+    let worker = ArchiveWorker(
+        store: store, account: account, root: root, intake: ReceiptIntake(agent: agent ?? "WeChat"), settle: 0)
+    func scan() throws { try worker.scan(accept: true, index: ManagedRootIndex(root: root)) }
+    try scan()
+    try scan()
+    let entities = try store.entities(account.id)
+    guard entities.count == 2, let first = entities.first(where: { $0.identity == original?.identity }),
+        try store.sources(account.id).count == 3, try readFileInfo(file.path) == original,
+        try allFiles(archive).count == 2
+    else { throw SyncError.message("归档隔离验证失败 \(worker.report.issues)") }
+    try fm.removeItem(at: root.appendingPathComponent(first.relative))
+    worker.events.rescan()
+    try scan()
+    guard try store.restorable(account.id).count == 1 else { throw SyncError.message("删除后未正确保留记录") }
+    let restored = try worker.restore(first.id)
+    try fm.removeItem(at: file)
+    worker.events.rescan()
+    try scan()
+    guard try readFileInfo(file.path) == nil, try readFileInfo(restored.path) == original,
+        try readFileInfo(alias.path) == original
+    else { throw SyncError.message("单边删除验证失败") }
+    if Bundle.main.bundleIdentifier == "local.hxl.WeChatSyncReleaseValidation" {
+        try timeArchiveEvents(store: store, account: account, root: root, month: month, archive: archive, agent: agent)
+    }
+    try store.rollbackArchive()
+    guard try store.hardLinks, try store.entities(account.id).count >= 2 else { throw SyncError.message("回退验证失败") }
+    print("PASS v6 独立内容、转发硬链接、单边删除、手动恢复、v5 回退。事件监听启动 \(worker.watching)")
+}
+
+private func timeArchiveEvents(
+    store: ContentRepository, account: Account, root: URL, month: URL, archive: URL, agent: String?
+) throws {
+    let worker = ArchiveWorker(
+        store: store, account: account, root: root, intake: ReceiptIntake(agent: agent ?? "WeChat"))
+    func tick() throws {
+        if worker.due { try worker.scan(accept: true, index: ManagedRootIndex(root: root)) }
+    }
+    try tick()
+    Thread.sleep(forTimeInterval: 1)
+    try tick()
+    let cpu = clock()
+    let start = Date()
+    for _ in 0..<4 {
+        Thread.sleep(forTimeInterval: 2)
+        try tick()
+    }
+    print("idle CPU (%)", Double(clock() - cpu) / Double(CLOCKS_PER_SEC) / Date().timeIntervalSince(start) * 100)
+    let file = month.appendingPathComponent("event.txt")
+    let path = archive.appendingPathComponent("event.txt")
+    let written = Date()
+    try Data("event-test".utf8).write(to: file)
+    let info = try readFileInfo(file.path)
+    var observed = false
+    while Date().timeIntervalSince(written) < 24 {
+        Thread.sleep(forTimeInterval: 2)
+        try tick()
+        if worker.report.hasPendingIntake { observed = true }
+        if try readFileInfo(path.path) == info {
+            let latency = Date().timeIntervalSince(written)
+            guard observed, latency >= 15, latency <= 20.5 else { throw SyncError.message("接收延迟异常 \(latency)") }
+            print("PASS FSEvents + 15s stability, seconds", latency)
+            return
+        }
+    }
+    throw SyncError.message("未收到预期的文件事件，监听启动 \(worker.watching)，观察到文件 \(observed)")
 }

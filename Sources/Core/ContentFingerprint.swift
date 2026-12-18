@@ -99,8 +99,10 @@ final class OpenedContent {
         return equal
     }
 
-    func validatePermissionSupport() throws {
-        guard initial.links == 1 else { throw SyncError.message("文件存在其他硬链接，未自动变更共享权限或合并") }
+    var linkCount: Int { Int(initial.links) }
+
+    func validatePermissionSupport(knownLinks: Int = 1) throws {
+        guard linkCount == knownLinks else { throw SyncError.message("文件存在其他硬链接，未自动变更共享权限或合并") }
         guard initial.flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND) == 0 else { throw SyncError.message("文件标记不支持自动权限变更") }
         guard let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else {
             if errno == ENOENT { return } // No extended ACL on this file.
@@ -135,19 +137,21 @@ final class OpenedContent {
         return result
     }
 
-    static func quarantineOnLink(_ url: URL) throws -> Data? {
+    static func quarantineNoFollow(_ url: URL) throws -> Data? {
         let key = "com.apple.quarantine"
         let size = getxattr(url.path, key, nil, 0, 0, XATTR_NOFOLLOW)
         if size < 0 && errno == ENOATTR { return nil }
-        guard size >= 0, size <= 64 * 1024 else { throw SyncError.message("准备链接的隔离属性无法安全读取") }
+        guard size >= 0, size <= 64 * 1024 else { throw SyncError.message("文件隔离属性无法安全读取") }
         var data = Data(count: size)
         let read = data.withUnsafeMutableBytes { getxattr(url.path, key, $0.baseAddress, size, 0, XATTR_NOFOLLOW) }
-        guard read == size else { throw SyncError.message("准备链接的隔离属性在读取时变化") }
+        guard read == size else { throw SyncError.message("文件隔离属性在读取时变化") }
         return data
     }
 
-    func compatibleMetadata(with other: OpenedContent, swappedQuarantine: Data? = nil) throws -> Bool {
-        try validatePermissionSupport(); try other.validatePermissionSupport()
+    func compatibleMetadata(with other: OpenedContent, swappedQuarantine: Data? = nil,
+                            incomingLinks: Int = 1, archivedLinks: Int = 1) throws -> Bool {
+        try validatePermissionSupport(knownLinks: incomingLinks)
+        try other.validatePermissionSupport(knownLinks: archivedLinks)
         guard info.mode & 0o111 == other.info.mode & 0o111 else { return false }
         var incoming = try attributes()
         var archived = try other.attributes()

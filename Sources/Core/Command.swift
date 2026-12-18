@@ -4,16 +4,18 @@ enum Command: Equatable {
     case application, background, checkStopped, disableLogin, help, selfTest, check, diagnose, listAccounts, configure
     case addAccount(String?), pauseAccount(String), resumeAccount(String), renameAccount(String, String)
     case removeAccount(String), restoreAccount(String), reauthorizeAccount(String), reauthorizeRoot, recoverAccounts
-    case restoreLinks(String, String, String)
-    case setReadOnly(String, Bool), applyReadOnly(String, Bool), listFileIssues(String?), recoverOperations(String?)
+    case previewRollback, rollbackV5
+    case listFileIssues(String?), recoverOperations(String?)
 
     var readOnly: Bool {
-        switch self { case .help, .selfTest, .check, .listAccounts, .listFileIssues: return true; default: return false }
+        switch self { case .help, .selfTest, .diagnose, .previewRollback, .check, .listAccounts, .listFileIssues: return true; default: return false }
     }
 
     static func parse(_ arguments: [String]) throws -> Command {
         switch arguments {
         case []: return .application
+        case ["--preview-rollback"]: return .previewRollback
+        case ["--rollback-v5"]: return .rollbackV5
         case ["--background"]: return .background
         case ["--check-stopped"]: return .checkStopped
         case ["--disable-login-item"]: return .disableLogin
@@ -43,20 +45,11 @@ enum Command: Equatable {
             default: break
             }
         }
-        if arguments.count == 3, !arguments[1].isEmpty, !arguments[1].hasPrefix("--"), ["on", "off"].contains(arguments[2]) {
-            if arguments[0] == "--set-read-only" { return .setReadOnly(arguments[1], arguments[2] == "on") }
-            if arguments[0] == "--apply-read-only" { return .applyReadOnly(arguments[1], arguments[2] == "on") }
-        }
         if arguments.count == 3, arguments[0] == "--add-account", arguments[1] == "--name", !arguments[2].isEmpty {
             return .addAccount(arguments[2])
         }
         if arguments.count == 4, arguments[0] == "--rename-account", arguments[2] == "--name", !arguments[1].isEmpty, !arguments[3].isEmpty {
             return .renameAccount(arguments[1], arguments[3])
-        }
-        if arguments.count == 5, arguments[0] == "--restore-links", arguments[3] == "--file",
-           !arguments[1].isEmpty, !arguments[2].isEmpty, !arguments[4].isEmpty,
-           !arguments[1].hasPrefix("--"), !arguments[2].hasPrefix("--"), arguments[4].hasPrefix("/") {
-            return .restoreLinks(arguments[1], arguments[2], arguments[4])
         }
         throw SyncError.message("命令或参数无效；使用 --help 查看用法")
     }
@@ -77,16 +70,14 @@ let commandHelp = """
   --reauthorize-account ID           重新授权原账号目录
   --reauthorize-root                 重新授权原管理根目录
   --recover-accounts                 恢复未完成的账号配置
-  --set-read-only ID on|off           设置以后新建实体的只读默认值
-  --apply-read-only ID on|off         显式调整已有实体的保护，未知原权限不解锁
   --list-file-issues [ID]             只读列出内容、来源及未完成操作状态
+  --preview-rollback                 核对 v6 回退条件与备份
+  --rollback-v5                   仅回退数据库至 v5，保留当前文件
   --recover-operations [ID]           仅恢复记录中的操作，不接纳新文件
-  --restore-links ACCOUNT ENTITY --file /绝对路径
-                                    预览并确认用另一文件恢复旧链接
   --check-stopped                    安装辅助：确认应用与同步写入已停止
   --disable-login-item               卸载辅助：停止后注销登录启动
   --check                            只读检查授权及账号目录
-  --diagnose                         在授权目录创建临时文件诊断（须停止后台）
+  --diagnose                         只读核对授权与磁盘卷
   --self-test                        仅使用临时样本自检
 
 CLI 写入命令前须先退出菜单栏应用或停止后台；设置窗口会按顺序保存配置。

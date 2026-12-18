@@ -5,7 +5,7 @@ func listAccounts(_ repository: AccountRepository) throws {
     print("管理根目录：\(root.path)")
     print("以下为保存的配置状态；目录与授权请用 --check 检查，不代表后台实时运行状态。")
     for account in try repository.accounts() {
-        let status = account.removed ? "已移除" : (account.intakeEnabled ? "同步新文件" : "暂停新文件（维护已有链接）")
+        let status = account.removed ? "已移除" : (account.intakeEnabled ? "同步新文件" : "暂停新文件")
         print("\(account.id)  \(account.name)  [\(status)]\n  微信：\(account.source)\n  归档：\(root.path)/\(account.archiveRelative)")
     }
     for setup in try repository.pendingSetups() {
@@ -49,6 +49,7 @@ func runBackground(content: ContentRepository) throws {
     var coordinator = makeCoordinator()
     while true {
         do {
+            if !coordinator.due { Thread.sleep(forTimeInterval: 1); continue }
             let result = try coordinator.scan()
             for account in result.accounts {
                 if let error = account.error { NSLog("账号 %@ 暂停：%@", account.accountID, error) }
