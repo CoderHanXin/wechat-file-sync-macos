@@ -14,7 +14,7 @@ struct ArchiveLink {
             birthSeconds: Int64(value.st_birthtimespec.tv_sec), birthNanoseconds: Int64(value.st_birthtimespec.tv_nsec))
     }
 
-    func create(_ source: String, expected: FileInfo, target: String, restoring: Bool) throws {
+    func create(_ source: String, expected: FileInfo, target: String, restoring: Bool, didLink: (() -> Void)? = nil) throws {
         guard validRelativePath(source), validRelativePath(target), expected.regular,
             let archiveID = account.archiveIdentity, archiveID.device == expected.identity.device,
             account.sourceIdentity.device == archiveID.device
@@ -44,6 +44,7 @@ struct ArchiveLink {
             info.st_mtimespec.tv_nsec == expected.modifiedNanoseconds
         else { throw SyncError.message("来源或归档目录在建链前发生变化") }
         try systemCall(linkat(from, url.lastPathComponent, to, dest.lastPathComponent, 0), "创建归档硬链接")
+        didLink?()
         guard fstatat(to, dest.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0, identity(info) == expected.identity,
             try readFileInfo(dest.path)?.identity == expected.identity,
             try readFileInfo(url.path)?.identity == expected.identity

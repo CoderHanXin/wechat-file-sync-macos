@@ -34,3 +34,18 @@ final class ManagedRootIndex {
         snapshot = .success(index)
     }
 }
+
+/// Check a recorded archive without reconciling its stored location or status.
+func observedArchive(_ original: ContentEntity, in root: URL, index: ManagedRootIndex?) throws -> ContentEntity {
+    var item = original
+    let info = try readFileInfo(hardPath(root, item.relative).path)
+    if info?.regular == true && info?.identity == item.identity {
+        item.status = .ready
+    } else if let moved = try index?.find(item.identity) {
+        item.relative = moved
+        item.status = .ready
+    } else {
+        item.status = info == nil ? .missing : .conflict
+    }
+    return item
+}

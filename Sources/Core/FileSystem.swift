@@ -9,6 +9,10 @@ func readFileInfo(_ path: String) throws -> FileInfo? {
         if errno == ENOENT || errno == ENOTDIR { return nil }
         throw SyncError.system("读取文件信息", errno)
     }
+    return fileInfo(value)
+}
+
+func fileInfo(_ value: stat) -> FileInfo {
     return FileInfo(
         identity: Identity(device: UInt64(value.st_dev), inode: UInt64(value.st_ino),
                            birthSeconds: Int64(value.st_birthtimespec.tv_sec),

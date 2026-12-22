@@ -6,11 +6,17 @@ import ScreenCaptureKit
 #endif
 
 /// Keeps SQLite and scanning off the main thread, on the same serial queue as settings writes.
-private final class DesktopWorker {
+final class DesktopWorker {
     private let queue = DispatchQueue(label: "wechat-file-sync.session", qos: .utility)
     private var session: ApplicationSession?
+    private var topics: DesktopTopics?
     private var timer: DispatchSourceTimer?
     private var lastPublished: ApplicationSnapshot?
+    private var historicalTurnQueued = false
+    private var nextHistoricalPublication = Date.distantPast
+    #if DESKTOP_TESTING
+    var historicalFixtureTurnDelay: TimeInterval = 0
+    #endif
     var update: ((ApplicationSnapshot?, String?) -> Void)?
     private let makeSession: () throws -> ApplicationSession
     private let scanInterval: TimeInterval
@@ -47,9 +53,20 @@ private final class DesktopWorker {
         queue.async {
             do {
                 self.session = try self.makeSession()
+                if let session = self.session {
+                    let directory = session.store.accounts.url.deletingLastPathComponent()
+                    self.topics = DesktopTopics(queue: self.queue, database: directory.appendingPathComponent("topic-suggestions.sqlite"),
+                                                session: session)
+                    session.didCreateArchive = { [weak worker = self] archive in
+                        worker?.topics?.schedule(archive)
+                    }
+                }
                 let timer = DispatchSource.makeTimerSource(queue: self.queue)
                 timer.schedule(deadline: .now(), repeating: self.scanInterval)
-                timer.setEventHandler { [weak runtime = self] in runtime?.tick() }
+                timer.setEventHandler { [weak runtime = self] in
+                    guard let runtime else { return }
+                    runtime.tick()
+                }
                 self.timer = timer; timer.resume()
                 self.publish()
             } catch { self.publish(error: String(describing: error)) }
@@ -63,8 +80,31 @@ private final class DesktopWorker {
         #if !DESKTOP_TESTING
         guard session.due else { return }
         #endif
-        do { try session.scan(); publish(skipUnchanged:true) }
-        catch where isDatabaseBusy(error) { publish() }
+        do {
+            try session.scan()
+            if session.historicalContinuationReady {
+                let now = Date()
+                if now >= nextHistoricalPublication {
+                    publish(skipUnchanged: true)
+                    nextHistoricalPublication = now.addingTimeInterval(0.2)
+                }
+                if !historicalTurnQueued {
+                    historicalTurnQueued = true
+                    #if DESKTOP_TESTING
+                    let delay = historicalFixtureTurnDelay
+                    #else
+                    let delay: TimeInterval = 0
+                    #endif
+                    queue.asyncAfter(deadline: .now() + delay) {
+                        self.historicalTurnQueued = false
+                        self.tick()
+                    }
+                }
+            } else {
+                nextHistoricalPublication = .distantPast
+                publish(skipUnchanged: true)
+            }
+        } catch where isDatabaseBusy(error) { publish() }
         catch { publish(error: String(describing: error)) }
     }
 
@@ -103,8 +143,78 @@ private final class DesktopWorker {
 
     func stop(_ done: @escaping () -> Void) {
         queue.async {
+            self.topics = nil
             self.timer?.cancel(); self.timer = nil; self.session = nil
             DispatchQueue.main.async(execute: done)
+        }
+    }
+
+    func topicSnapshot(completion: @escaping (Result<DesktopTopicSnapshot, Error>) -> Void) {
+        performTopic({ topics, session in
+            let accounts = try session.store.accounts.accounts().filter { !$0.removed }
+            return topics.snapshot(accounts: accounts)
+        }, completion: completion)
+    }
+
+    func setTopicRoute(_ route: MagpieTopicRoute?, automaticallyOrganize: Bool,
+                       completion: @escaping (Result<Void, Error>) -> Void) {
+        performTopic({ topics, _ in try topics.configure(route, automaticallyOrganize: automaticallyOrganize) }, completion: completion)
+    }
+
+    func organizationScope(accountID: String, includeSuggestions: Bool = true, completion: @escaping (Result<DesktopOrganizationScope, Error>) -> Void) {
+        performTopic({ topics, _ in
+            try topics.preview(accountID: accountID, includeSuggestions: includeSuggestions)
+        }, completion: completion)
+    }
+
+    func organizationFolders(accountID: String, completion: @escaping (Result<[ArchiveOrganizationFolder], Error>) -> Void) {
+        performTopic({ _, session in
+            try session.withArchiveOrganizer(accountID: accountID) { try $0.folders() }
+        }, completion: completion)
+    }
+
+    func createOrganizationFolder(accountID: String, parent: ArchiveOrganizationFolder, name: String,
+                                  completion: @escaping (Result<ArchiveOrganizationFolder, Error>) -> Void) {
+        performTopic({ _, session in
+            try session.withArchiveOrganizer(accountID: accountID) { try $0.createFolder(named: name, in: parent) }
+        }, completion: completion)
+    }
+
+    func saveOrganizationSuggestions(accountID: String, suggestions: [(ArchiveOrganizationFile, ArchiveTopicSuggestion)]) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            performTopic({ topics, _ in try topics.saveManual(accountID: accountID, suggestions: suggestions) }) {
+                continuation.resume(with: $0)
+            }
+        }
+    }
+
+    func applyOrganization(accountID: String, moves: [ArchiveOrganizationMove],
+                           completion: @escaping (Result<ArchiveOrganizationResult, Error>) -> Void) {
+        performTopic({ topics, _ in try topics.apply(accountID: accountID, moves: moves) }, completion: completion)
+    }
+
+    func organizationRules(accountID: String, includeFolders: Bool = false,
+                           completion: @escaping (Result<DesktopOrganizationRules, Error>) -> Void) {
+        performTopic({ topics, _ in try topics.rules(accountID: accountID, includeFolders: includeFolders) }, completion: completion)
+    }
+
+    func saveOrganizationRule(_ rule: ArchiveOrganizationRule, validateFolder: Bool = true,
+                              completion: @escaping (Result<Void, Error>) -> Void) {
+        performTopic({ topics, _ in try topics.saveRule(rule, validateFolder: validateFolder) }, completion: completion)
+    }
+
+    func removeOrganizationRule(_ rule: ArchiveOrganizationRule, completion: @escaping (Result<Void, Error>) -> Void) {
+        performTopic({ topics, _ in try topics.removeRule(id: rule.id, accountID: rule.accountID) }, completion: completion)
+    }
+
+    private func performTopic<T>(_ action: @escaping (DesktopTopics, ApplicationSession) throws -> T,
+                                 completion: @escaping (Result<T, Error>) -> Void) {
+        queue.async {
+            let result = Result {
+                guard let topics = self.topics, let session = self.session else { throw SyncError.message("请等待同步服务启动。") }
+                return try action(topics, session)
+            }
+            DispatchQueue.main.async { completion(result) }
         }
     }
 }
@@ -113,13 +223,37 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
     fileprivate static let defaultSettingsSize = NSSize(width: 960, height: 620)
     private static let minimumSettingsSize = NSSize(width: 880, height: 600)
 
+    private enum SettingsPage: Int, CaseIterable {
+        case accounts, organization, general
+
+        var title: String {
+            switch self {
+            case .accounts: "账号与文件"
+            case .organization: "文件整理"
+            case .general: "通用"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .accounts: "person.crop.circle"
+            case .organization: "folder"
+            case .general: "gearshape.fill"
+            }
+        }
+    }
+
     private let worker: DesktopWorker
+    private let topicSettings: TopicSettings
+    private let ruleEditor: ArchiveRuleEditor
+    private let organizationMode = NSSegmentedControl(labels: ["自动整理", "手动整理"], trackingMode: .selectOne, target: nil, action: nil)
+    private var automaticOrganization: NSStackView!
+    private var rulesView: ArchiveRulesView!
     private let makeBookmark: (URL) throws -> Data
     private let resolveBookmark: (Data) throws -> DirectoryLease
     private var statusItem: NSStatusItem!
     private let menuStatus = NSMenuItem(title: "等待检查", action: nil, keyEquivalent: "")
     private let menuProblem = NSMenuItem(title: "查看同步问题", action: #selector(showSyncProblem(_:)), keyEquivalent: "")
-    private let menuOpenRoot = NSMenuItem(title: "打开文件保存位置", action: #selector(openRoot(_:)), keyEquivalent: "")
     fileprivate var window: NSWindow!
     private let status = NSTextField(labelWithString: "等待检查")
     private let statusDot = NSImageView()
@@ -134,6 +268,7 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
     private var managedAccountGroup: NSView!
     private var setupGroup: NSView!
     private var syncSection: NSView!
+    private var historicalArchiveButton: NSButton!
     private var folderSection: NSView!
     private var storageSection: NSView!
     private var allowWeChat: NSButton!
@@ -167,14 +302,19 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
     private var draftRoot: DirectoryLease?
     private var setupError: String?
     private var accountPage: NSStackView!
+    private var organizationPage: NSStackView!
     private var generalPage: NSStackView!
-    private var navigation: [NSButton] = []
+    private var navigation: [SettingsPage: NSButton] = [:]
+    private var selectedPage = SettingsPage.accounts
     private let pageTitle = NSTextField(labelWithString: "账号与文件")
     private var pageScroll: NSScrollView!
     private let login = NSSwitch()
     private let loginStatus = NSTextField(labelWithString: "")
     private var actionButtons: [NSButton] = []
     private var snapshot: ApplicationSnapshot?
+    private var historicalWindow: HistoricalArchiveWindow?
+    private var organizationWindow: ManualOrganizationWindow?
+    private var archiveRestoreWindow: ArchiveRestoreWindow?
     private var busy = false
     private var selectedID: String?
     private var terminating = false
@@ -187,8 +327,12 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
     #endif
 
     fileprivate init(worker: DesktopWorker = DesktopWorker(), makeBookmark: @escaping (URL) throws -> Data = newBookmark,
-                     resolveBookmark: @escaping (Data) throws -> DirectoryLease = bookmarkScope) {
+                     resolveBookmark: @escaping (Data) throws -> DirectoryLease = bookmarkScope,
+                     readTopicModels: TopicSettings.ReadModels? = nil,
+                     draftGenerator: ArchiveRuleEditor.DraftGenerator? = nil) {
         self.worker = worker
+        topicSettings = TopicSettings(worker: worker, readModels: readTopicModels)
+        ruleEditor = ArchiveRuleEditor(worker: worker, generator: draftGenerator)
         self.makeBookmark = makeBookmark
         self.resolveBookmark = resolveBookmark
         super.init()
@@ -226,6 +370,7 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
 
     func windowWillClose(_ notification: Notification) {
         if addPopover.isShown { addPopover.close() }
+        topicSettings.cancelLoading()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -256,7 +401,7 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
         menuProblem.target = self; menuProblem.isHidden = true; menu.addItem(menuProblem)
         menu.addItem(.separator())
         menu.addItem(withTitle: "设置", action: #selector(showSettings(_:)), keyEquivalent: ",").target = self
-        menuOpenRoot.target = self; menuOpenRoot.isEnabled = false; menu.addItem(menuOpenRoot)
+        menu.addItem(withTitle: "手动整理…", action: #selector(showManualOrganization(_:)), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出", action: #selector(quit(_:)), keyEquivalent: "q").target = self
         statusItem.menu = menu
@@ -269,6 +414,20 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
             edit.addItem(withTitle: name, action: action, keyEquivalent: key)
         }
         editItem.submenu = edit; main.addItem(editItem); NSApp.mainMenu = main
+    }
+
+    @objc private func showManualOrganization(_ sender: Any?) {
+        organizationMode.selectedSegment = 1
+        showPage(.organization)
+        showSettings(nil)
+    }
+
+    @objc private func changeOrganizationMode(_ sender: Any?) {
+        let manual = organizationMode.selectedSegment == 1
+        automaticOrganization.isHidden = manual
+        organizationWindow?.view.isHidden = !manual
+        pageScroll.contentView.scroll(to: .zero)
+        refreshTopicSettings()
     }
 
     private func button(_ title: String, _ action: Selector) -> NSButton {
@@ -418,7 +577,7 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
         loginStatus.font = .systemFont(ofSize: 11); loginStatus.textColor = .secondaryLabelColor
         more.bezelStyle = .roundRect; more.controlSize = .small; more.font = .systemFont(ofSize: 12)
         more.addItem(withTitle: "更多操作")
-        for (title, action) in [("恢复归档文件…", #selector(restoreArchive(_:))), ("恢复管理此账号…", #selector(authorizeAccount(_:))), ("停止管理此账号…", #selector(removeAccount(_:)))] {
+        for (title, action) in [(ArchiveRestoreWindow.menuTitle, #selector(restoreArchive(_:))), ("恢复管理此账号…", #selector(authorizeAccount(_:))), ("停止管理此账号…", #selector(removeAccount(_:)))] {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: ""); item.target = self; more.menu?.addItem(item)
         }
         more.menu?.autoenablesItems = false
@@ -453,7 +612,11 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
         managedAccountGroup.widthAnchor.constraint(equalTo: accountGroups.widthAnchor).isActive = true
         setupGroup.widthAnchor.constraint(equalTo: accountGroups.widthAnchor).isActive = true
         setupFeedback.widthAnchor.constraint(equalTo: accountGroups.widthAnchor).isActive = true
-        let syncGroup = group([settingRow("同步新文件", detail: "仅同步月份目录下的微信文件和无来源标记的文件，跳过子目录。", control: syncSwitch)])
+        historicalArchiveButton = button("选择范围…", #selector(openHistoricalArchive(_:)))
+        let syncGroup = group([
+            settingRow("同步新文件", detail: "仅同步月份目录下的微信文件和无来源标记的文件，跳过子目录。", control: syncSwitch),
+            settingRow("历史补归档", control: historicalArchiveButton)
+        ])
         let folderTitle = NSTextField(labelWithString: "账号文件夹"); folderTitle.font = .systemFont(ofSize: 13)
         let folderContent = column([folderTitle, accountInfo], spacing: 5)
         accountInfo.widthAnchor.constraint(equalTo: folderContent.widthAnchor).isActive = true
@@ -470,7 +633,9 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
             label.widthAnchor.constraint(equalTo: rootContent.widthAnchor).isActive = true
         }
         let rootGroup = group([rootContent,
-            row(button("选择保存文件夹…", #selector(authorizeRoot(_:))), button("在 Finder 中打开", #selector(openRoot(_:))), spacer())])
+            row(button("选择保存文件夹…", #selector(authorizeRoot(_:))), button("在 Finder 中打开", #selector(openRoot(_:))), spacer()),
+            settingRow("归档排除",
+                       control: button("编辑…", #selector(editArchiveExclusions(_:))))])
         let loginText = column([NSTextField(labelWithString: "登录时启动"), loginStatus], spacing: 3)
         login.controlSize = .small; login.setAccessibilityLabel("登录时启动")
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "开发版"
@@ -479,12 +644,32 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
         generalPage = column([storageSection,
             section("启动", group([row(loginText, spacer(), login)])),
             section("关于", group([settingRow("微信文件同步", detail: "为微信新文件创建归档硬链接。", control: versionLabel)]))], spacing: 28)
+        let modelControls = row(topicSettings.model, topicSettings.refresh, topicSettings.disconnect)
+        let modelRow = settingRow("Codex 模型", control: modelControls)
+        let modelGroup = column([modelRow, topicSettings.feedback], spacing: 6)
+        for view in modelGroup.arrangedSubviews { view.widthAnchor.constraint(equalTo: modelGroup.widthAnchor).isActive = true }
+        rulesView = ArchiveRulesView(worker: worker, editor: ruleEditor)
+        organizationMode.target = self
+        organizationMode.action = #selector(changeOrganizationMode(_:))
+        organizationMode.selectedSegment = 0
+        let modeRow = row(organizationMode, spacer())
+        organizationWindow = ManualOrganizationWindow(worker: worker, ruleEditor: ruleEditor)
+        let manualPage = organizationWindow!.view
+        manualPage.isHidden = true
+        automaticOrganization = column([
+            section("整理规则", rulesView, note: "新归档只在命中一条已启用规则时移动。"),
+            section("规则草稿模型", group([modelGroup]), note: "生成草稿时，规则描述和候选文件夹名称通过 Magpie 发送给所选模型。")
+        ], spacing: 22)
+        for view in automaticOrganization.arrangedSubviews {
+            view.widthAnchor.constraint(equalTo: automaticOrganization.widthAnchor).isActive = true
+        }
+        organizationPage = column([modeRow, automaticOrganization, manualPage], spacing: 18)
         let side = SettingsSurface(.sidebar)
         let sideStack = column([], spacing: 6); sideStack.translatesAutoresizingMaskIntoConstraints = false
-        for (index, title) in ["账号与文件", "通用"].enumerated() {
-            let button = SettingsNavigationButton(title: title, symbol: index == 0 ? "person.crop.circle" : "gearshape.fill", target: self, action: #selector(changePage(_:)))
-            button.tag = index; button.heightAnchor.constraint(equalToConstant: 38).isActive = true
-            navigation.append(button); sideStack.addArrangedSubview(button)
+        for page in SettingsPage.allCases {
+            let button = SettingsNavigationButton(title: page.title, symbol: page.symbol, target: self, action: #selector(changePage(_:)))
+            button.tag = page.rawValue; button.heightAnchor.constraint(equalToConstant: 38).isActive = true
+            navigation[page] = button; sideStack.addArrangedSubview(button)
             button.widthAnchor.constraint(equalTo: sideStack.widthAnchor).isActive = true
         }
         side.addSubview(sideStack)
@@ -497,7 +682,7 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
         pageScroll.translatesAutoresizingMaskIntoConstraints = false; body.addSubview(pageScroll)
         let document = SettingsDocument(); document.translatesAutoresizingMaskIntoConstraints = false
         pageScroll.documentView = document
-        for page in [accountPage!, generalPage!] {
+        for page in SettingsPage.allCases.map(pageView) {
             page.translatesAutoresizingMaskIntoConstraints = false; document.addSubview(page)
             NSLayoutConstraint.activate([page.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 32),
                 page.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -32),
@@ -506,6 +691,7 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
         }
         // Only the selected page sets the scrollable height.
         accountPage.identifier = NSUserInterfaceItemIdentifier("accountPage")
+        organizationPage.identifier = NSUserInterfaceItemIdentifier("organizationPage")
         generalPage.identifier = NSUserInterfaceItemIdentifier("generalPage")
         let outer = row(side, body); outer.spacing = 0; outer.alignment = .height
         outer.translatesAutoresizingMaskIntoConstraints = false; window.contentView!.addSubview(outer)
@@ -523,22 +709,51 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
             pageScroll.topAnchor.constraint(equalTo: headerLine.bottomAnchor), pageScroll.leadingAnchor.constraint(equalTo: body.leadingAnchor),
             pageScroll.trailingAnchor.constraint(equalTo: body.trailingAnchor), pageScroll.bottomAnchor.constraint(equalTo: body.bottomAnchor),
             document.widthAnchor.constraint(equalTo: pageScroll.contentView.widthAnchor)])
-        showPage(0); refreshLogin()
+        let manualHeight = manualPage.heightAnchor.constraint(equalTo: pageScroll.contentView.heightAnchor, constant: -100)
+        manualHeight.priority = .defaultHigh
+        manualHeight.isActive = true
+        showPage(.accounts); refreshLogin()
     }
 
     private var pageHeight: NSLayoutConstraint?
-    private func showPage(_ index: Int) {
-        if index != 0 && addPopover.isShown { addPopover.close() }
-        pageTitle.stringValue = index == 0 ? "账号与文件" : "通用"
+    private func pageView(_ page: SettingsPage) -> NSStackView {
+        switch page {
+        case .accounts: accountPage
+        case .organization: organizationPage
+        case .general: generalPage
+        }
+    }
+
+    private func showPage(_ selection: SettingsPage) {
+        if selection != .accounts && addPopover.isShown { addPopover.close() }
+        selectedPage = selection
+        pageTitle.stringValue = selection.title
         pageHeight?.isActive = false
-        let page = index == 0 ? accountPage! : generalPage!
+        let page = pageView(selection)
         pageHeight = page.bottomAnchor.constraint(equalTo: page.superview!.bottomAnchor, constant: -24)
         pageHeight?.isActive = true
-        accountPage.isHidden = index != 0; generalPage.isHidden = index != 1
-        for button in navigation { button.state = button.tag == index ? .on : .off }
+        for tab in SettingsPage.allCases { pageView(tab).isHidden = tab != selection }
+        for (tab, button) in navigation { button.state = tab == selection ? .on : .off }
         pageScroll.contentView.scroll(to: .zero)
+        if selection == .organization { changeOrganizationMode(nil) }
     }
-    @objc private func changePage(_ sender: NSButton) { showPage(sender.tag) }
+
+    private func refreshTopicSettings() {
+        #if DESKTOP_TESTING
+        guard !manualPreviewOnly else { return }
+        #endif
+        guard selectedPage == .organization && window.isVisible else { return }
+        if organizationMode.selectedSegment == 1 {
+            organizationWindow?.open(accountID: selectedID)
+        } else {
+            topicSettings.load()
+            rulesView.load(preferredAccount: selectedID)
+        }
+    }
+
+    @objc private func changePage(_ sender: NSButton) {
+        if let page = SettingsPage(rawValue: sender.tag) { showPage(page) }
+    }
 
     fileprivate var account: Account? { snapshot?.accounts.first { $0.id == selectedID } }
 
@@ -580,7 +795,7 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
             button.isEnabled = !busy && snapshot != nil && !stateUnavailable && !terminating
             let action = button.action
             if action == #selector(openAccountFolder(_:)) { button.isEnabled = button.isEnabled && account != nil && account?.removed == false }
-            if action == #selector(openRoot(_:)) { button.isEnabled = button.isEnabled && menuOpenRoot.isEnabled }
+            if action == #selector(openRoot(_:)) { button.isEnabled = button.isEnabled && !savingLocationUnavailable && snapshot?.root != nil }
             if action == #selector(authorizeRoot(_:)) {
                 button.title = snapshot?.root == nil ? "选择保存文件夹…" : snapshot?.canChooseRoot == true ? "更改保存位置…" : "重新选择保存文件夹…"
             }
@@ -588,6 +803,9 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
         let editable = !busy && !stateUnavailable && !terminating && snapshot != nil
         accountPicker.isEnabled = editable && !accounts.isEmpty
         syncSwitch.isEnabled = editable && account != nil && account?.removed == false
+        let hasUnfinishedBatch = snapshot?.historicalArchive.map { $0.state != .completed } == true
+        historicalArchiveButton.title = hasUnfinishedBatch ? "查看进度…" : "选择范围…"
+        historicalArchiveButton.isEnabled = editable && snapshot?.root != nil && (account?.removed == false || hasUnfinishedBatch)
         more.isEnabled = editable && account != nil
         for item in more.menu?.items.dropFirst() ?? [] {
             item.isEnabled = editable && account != nil
@@ -600,6 +818,7 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
         }
         login.isEnabled = !busy && !stateUnavailable && !terminating
         renderAccountSetup(accounts: accounts, editable: editable)
+        historicalWindow?.update(snapshot, error: stateUnavailable ? stateError ?? "状态暂不可用" : nil)
     }
 
     private var savingLocationUnavailable: Bool {
@@ -637,7 +856,6 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
         status.toolTip = stateError ?? snapshot?.message
         if menuStatus.title != status.stringValue { menuStatus.title = status.stringValue }
         menuProblem.isHidden = !hasProblem
-        menuOpenRoot.isEnabled = !stateUnavailable && !savingLocationUnavailable && !busy && !terminating && snapshot?.root != nil
         statusItem.button?.toolTip = status.toolTip ?? status.stringValue
     }
 
@@ -766,6 +984,7 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
             window.center(); hasShownSettings = true
         }
         NSApp.activate(ignoringOtherApps: true); refreshLogin()
+        refreshTopicSettings()
     }
     @objc private func quit(_ sender: Any?) { NSApp.terminate(nil) }
     @objc private func selectAccount(_ sender: Any?) {
@@ -779,7 +998,7 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
         guard !menuProblem.isHidden else { return }
         if addPopover.isShown { addPopover.close() }
         if savingLocationUnavailable {
-            showPage(1)
+            showPage(.general)
         } else {
             setupError = nil
             if !stateUnavailable && stateError == nil, let snapshot, snapshot.accountIssues[selectedID ?? ""] == nil,
@@ -790,7 +1009,7 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
                 accountPicker.select(item)
             }
             selectAccount(nil)
-            showPage(0)
+            showPage(.accounts)
         }
         showSettings(nil)
     }
@@ -1073,25 +1292,64 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
         }
     }
 
+    @objc private func openHistoricalArchive(_ sender: Any?) {
+        guard !stateUnavailable, !terminating, let snapshot else { return }
+        if historicalWindow == nil { historicalWindow = HistoricalArchiveWindow(worker: worker) }
+        historicalWindow?.open(accountID: account?.id, snapshot: snapshot)
+    }
+
     @objc private func restoreArchive(_ sender: Any?) {
-        guard let account, !account.removed, let choices = snapshot?.restorableArchives[account.id], !choices.isEmpty else { return }
-        let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 490, height: 26))
-        for entity in choices { picker.addItem(withTitle: entity.relative) }
-        let prompt = NSAlert()
-        prompt.messageText = "从微信恢复归档文件？"
-        prompt.informativeText = "先查找原文件。如果只剩微信入口，将在账号文件夹重新建立硬链接，不覆盖同名文件。"
-        prompt.accessoryView = picker
-        prompt.addButton(withTitle: "恢复归档"); prompt.addButton(withTitle: "取消")
-        guard prompt.runModal() == .alertFirstButtonReturn, choices.indices.contains(picker.indexOfSelectedItem) else { return }
-        let id = choices[picker.indexOfSelectedItem].id
-        perform({ session -> URL in
-            let root = try session.savedRootAccess()
-            let current = try session.store.accounts.account(account.id)
-            let source = try sourceScope(current)
-            defer { withExtendedLifetime((root, source)) {} }
-            let configured = try AccountManager(repository: session.store.accounts).validatedRoot()
-            return try ArchiveWorker(store: session.store, account: current, root: configured.url, watch:false).restore(id)
-        }, then: { [weak self] url in _ = self?.alert("归档文件可用", url.path) })
+        guard !busy, !terminating, !stateUnavailable, window.attachedSheet == nil,
+              let account, !account.removed else { return }
+        perform({ try $0.archiveRestoreCandidates(accountID: account.id) }, then: { [weak self] choices in
+            guard let self, self.account?.id == account.id, self.window.isVisible, self.window.attachedSheet == nil else { return }
+            self.showArchiveRestore(choices, account: account)
+        })
+    }
+
+    private func showArchiveRestore(_ choices: [ContentEntity], account: Account) {
+        guard !choices.isEmpty else {
+            let alert = NSAlert()
+            alert.messageText = "没有需要重新归档的文件"
+            alert.addButton(withTitle: "好")
+            alert.beginSheetModal(for: window)
+            return
+        }
+        let picker = ArchiveRestoreWindow(archives: choices, archiveRelative: account.archiveRelative) { [weak self] selected in
+            self?.rearchive(selected, accountID: account.id)
+        }
+        guard let sheet = picker.window else { return }
+        archiveRestoreWindow = picker
+        window.beginSheet(sheet) { [weak self] _ in self?.archiveRestoreWindow = nil }
+    }
+
+    private func rearchive(_ selected: [ContentEntity], accountID: String) {
+        perform({ try $0.restoreArchives(selected, accountID: accountID) },
+                then: { [weak self] result in self?.showRearchiveResult(result) })
+    }
+
+    private func showRearchiveResult(_ result: ArchiveWorker.RestoreResult) {
+        let alert = NSAlert()
+        alert.messageText = "重新归档结果"
+        var summary = "归档可用 \(result.available) 份，未成功 \(result.issues.count) 份。"
+        if result.notAttempted > 0 { summary += "未处理 \(result.notAttempted) 份。" }
+        alert.informativeText = summary
+        if !result.issues.isEmpty {
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 430, height: 118))
+            scroll.borderType = .bezelBorder
+            scroll.hasVerticalScroller = true
+            let text = NSTextView(frame: scroll.contentView.bounds)
+            text.isEditable = false
+            text.isVerticallyResizable = true
+            text.autoresizingMask = .width
+            text.textContainer?.widthTracksTextView = true
+            text.textContainerInset = NSSize(width: 6, height: 4)
+            text.string = result.issues.joined(separator: "\n")
+            scroll.documentView = text
+            alert.accessoryView = scroll
+        }
+        alert.addButton(withTitle: "好")
+        alert.beginSheetModal(for: window)
     }
 
     private func refreshLogin() {
@@ -1111,6 +1369,63 @@ fileprivate final class DesktopController: NSObject, NSApplicationDelegate, NSWi
         #endif
     }
 
+    @objc private func editArchiveExclusions(_ sender: Any?) {
+        perform({ try $0.store.archiveExclusions() }, then: { [weak self] rules in
+            self?.showArchiveExclusionEditor(rules)
+        })
+    }
+
+    private func showArchiveExclusionEditor(_ rules: ArchiveExclusions, message: String? = nil) {
+        guard window.isVisible, window.attachedSheet == nil else { return }
+        func editor(_ title: String, values: [String], identifier: String) -> (NSStackView, NSTextView) {
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 213, height: 112))
+            scroll.borderType = .bezelBorder
+            scroll.hasVerticalScroller = true
+            let input = NSTextView(frame: scroll.contentView.bounds)
+            input.identifier = NSUserInterfaceItemIdentifier(identifier)
+            input.setAccessibilityLabel(title)
+            input.isRichText = false
+            input.isAutomaticQuoteSubstitutionEnabled = false
+            input.isAutomaticDashSubstitutionEnabled = false
+            input.isAutomaticTextReplacementEnabled = false
+            input.font = .systemFont(ofSize: NSFont.systemFontSize)
+            input.textContainerInset = NSSize(width: 6, height: 4)
+            input.isVerticallyResizable = true
+            input.autoresizingMask = .width
+            input.textContainer?.widthTracksTextView = true
+            input.string = values.joined(separator: "\n")
+            scroll.documentView = input
+            scroll.widthAnchor.constraint(equalToConstant: 213).isActive = true
+            scroll.heightAnchor.constraint(equalToConstant: 112).isActive = true
+            let label = NSTextField(labelWithString: title)
+            label.font = .systemFont(ofSize: 13, weight: .medium)
+            return (column([label, scroll], spacing: 6), input)
+        }
+        let (keywords, keywordInput) = editor("文件名包含", values: rules.keywords.values, identifier: "archiveKeywords")
+        let (suffixes, suffixInput) = editor("文件后缀为", values: rules.fileExtensions, identifier: "archiveExtensions")
+        let editors = row(keywords, suffixes)
+        editors.spacing = 14
+        editors.frame.size = editors.fittingSize
+
+        let alert = NSAlert()
+        alert.messageText = "归档排除"
+        alert.informativeText = message ?? "每行填写一项。适用于新文件自动归档和历史补归档。"
+        alert.accessoryView = editors
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "取消")
+        alert.window.initialFirstResponder = keywordInput
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            let edited = ArchiveExclusions(keywords: keywordInput.string.components(separatedBy: .newlines),
+                fileExtensions: suffixInput.string.components(separatedBy: .newlines))
+            self?.perform({ try $0.setArchiveExclusions(edited) }, then: { [weak self] in
+                if edited != rules { self?.historicalWindow?.exclusionRulesChanged() }
+            }, onError: { [weak self] detail in
+                self?.showArchiveExclusionEditor(edited, message: detail)
+            })
+        }
+    }
+
     @objc private func toggleLogin(_ sender: Any?) {
         do {
             if login.state == .on { try SMAppService.mainApp.register() }
@@ -1128,6 +1443,41 @@ func runDesktop() {
 }
 
 #if DESKTOP_TESTING
+@available(macOS 14.4, *)
+func captureFixtureWindow(_ window: NSWindow, to output: URL) throws {
+    window.contentView!.layoutSubtreeIfNeeded(); window.display()
+    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    var result: Result<CGImage, Error>?
+    let windowID = CGWindowID(window.windowNumber)
+    Task { @MainActor in
+        do {
+            // Capture only an AppKit window owned by this isolated fixture process.
+            let content = try await SCShareableContent.currentProcess
+            guard let own = content.windows.first(where: { $0.windowID == windowID }) else {
+                throw SyncError.message("系统未提供当前临时窗口的截图范围")
+            }
+            let filter = SCContentFilter(desktopIndependentWindow: own)
+            let config = SCStreamConfiguration()
+            config.width = Int(own.frame.width * window.backingScaleFactor)
+            config.height = Int(own.frame.height * window.backingScaleFactor)
+            config.showsCursor = false; config.ignoreShadowsSingleWindow = true
+            result = .success(try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config))
+        } catch { result = .failure(error) }
+    }
+    let deadline = Date().addingTimeInterval(10)
+    while result == nil && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+    guard let result else { throw SyncError.message("临时窗口截图超时") }
+    let bitmap = NSBitmapImageRep(cgImage: try result.get())
+    guard let png = bitmap.representation(using: .png, properties: [:]) else { throw SyncError.message("无法编码窗口截图") }
+    try png.write(to: output)
+    print("已截取当前临时窗口：\(output.path)")
+}
+
+@available(macOS 14.4, *)
+func desktopHistoricalArchiveTest(output: URL) throws {
+    try DesktopController.reviewHistoricalArchive(output: output)
+}
+
 /// Compiled only by test-desktop.sh; no real app support, bookmarks, login item or source access.
 func desktopPreviewTest(output: URL, manual: Bool = false, autoClose: Bool = false, captureRequested: Bool = false) throws {
     let temporary = try canonicalDirectory(FileManager.default.temporaryDirectory).appendingPathComponent("wechat-ui-tests-" + UUID().uuidString)
@@ -1196,11 +1546,365 @@ func desktopPreviewTest(output: URL, manual: Bool = false, autoClose: Bool = fal
     try controller.reviewSettingsShortcut()
     controller.reviewReadFailureState(try session.snapshot())
     controller.window.close()
-    try DesktopController.reviewInlineSetup(temporary: temporary)
+    let exclusionsShot = captureRequested ? output.deletingPathExtension().appendingPathExtension("exclusions.png") : nil
+    let organizationSettingsShot = captureRequested ? output.deletingPathExtension().appendingPathExtension("organization-settings.png") : nil
+    try DesktopController.reviewInlineSetup(temporary: temporary, exclusionsScreenshot: exclusionsShot,
+                                            organizationScreenshot: organizationSettingsShot)
     try desktopWorkerReviewTest(temporary: temporary)
+    let organizationShot = captureRequested ? output.deletingPathExtension().appendingPathExtension("organization.png") : nil
+    try desktopOrganizationTest(temporary: temporary, screenshot: nil)
+    try DesktopController.reviewArchiveRules(temporary: temporary, manualScreenshot: organizationShot,
+                                             automaticScreenshot: organizationSettingsShot)
+    let restoreShot = captureRequested ? output.deletingPathExtension().appendingPathExtension("rearchive.png") : nil
+    try DesktopController.reviewArchiveRestore(temporary: temporary, screenshot: restoreShot)
     print("临时样本设置界面、自定义目录、账号状态和关闭／重开检查通过")
 }
+
+func desktopOrganizationPreview(autoClose: Bool = false) throws {
+    NSApp.setActivationPolicy(.regular)
+    let temporary = try canonicalDirectory(FileManager.default.temporaryDirectory)
+        .appendingPathComponent("wechat-organization-preview-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    try DesktopController.reviewArchiveRules(temporary: temporary, manualScreenshot: nil, automaticScreenshot: nil,
+                                             interactive: true, autoClose: autoClose)
+}
+
+private func desktopOrganizationTest(temporary: URL, screenshot: URL?) throws {
+    let sessionFolder = temporary.appendingPathComponent("organization-state")
+    let root = temporary.appendingPathComponent("organization-root")
+    let source = temporary.appendingPathComponent("xwechat_files/示例账号/msg/file")
+    let month = source.appendingPathComponent("2026-12")
+    for folder in [root, month] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+    let database = sessionFolder.appendingPathComponent("state.sqlite")
+    func makeSession() throws -> ApplicationSession {
+        try ApplicationSession(database: database, rootAuthorization: { DirectoryLease(url: $0.url) },
+                               sourceAuthorization: { DirectoryLease(url: $0.sourceURL) }, settleSeconds: 0)
+    }
+    let manualName = "个人信息保护-培训小结.pptx"
+    let suggestedTheme = "传统村落保护"
+    let suggestedName = suggestedTheme + "-调查表.docx"
+    let theme = "可信数据空间"
+    let autoName = theme + "-接入规范.pdf"
+    let unknownName = "会议纪要.docx"
+    let nested = "Finder 自建/资料"
+    let account: Account
+    do {
+        let seed = try makeSession()
+        try seed.store.enableArchive()
+        let manager = AccountManager(repository: seed.store.accounts)
+        try manager.configureRoot(root, bookmark: nil)
+        account = try manager.add(source: source, name: "示例账号", bookmark: nil)
+        for name in [manualName, suggestedName] { try Data("synthetic".utf8).write(to: month.appendingPathComponent(name)) }
+        try seed.scan()
+        try seed.scan()
+    }
+    let archive = root.appendingPathComponent(account.archiveRelative)
+    try FileManager.default.createDirectory(at: archive.appendingPathComponent(nested), withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: archive.appendingPathComponent("另一个目录/资料"), withIntermediateDirectories: true)
+
+    let classifier: DesktopTopics.Classifier = { filename, _ in
+        if filename == autoName { return theme }
+        if filename == suggestedName { return suggestedTheme }
+        return nil
+    }
+    let worker = DesktopWorker(makeSession: makeSession, scanInterval: 0.15)
+    var healthy = false
+    worker.update = { value, _ in healthy = value?.syncStatus == .idle }
+    worker.start()
+    defer {
+        var stopped = false
+        worker.stop { stopped = true }
+        let until = Date().addingTimeInterval(5)
+        while !stopped && Date() < until { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+    }
+    func wait(_ step: String, _ check: () -> Bool) throws {
+        let deadline = Date().addingTimeInterval(5)
+        while !check(), Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+        guard check() else { throw SyncError.message("主题归类临时样本超时（\(step)）") }
+    }
+    try wait("启动") { healthy }
+    let fixtureRoute = MagpieTopicRoute(model: "codex/fixture", accountPin: "codex/fixture")
+    var configured = false
+    worker.setTopicRoute(fixtureRoute, automaticallyOrganize: true) {
+        if case .success = $0 { configured = true }
+    }
+    try wait("保存合成模型") { configured }
+    let autoFolder = archive.appendingPathComponent(theme)
+    try FileManager.default.createDirectory(at: autoFolder, withIntermediateDirectories: false)
+    let autoIdentity = try readFileInfo(autoFolder.path)!.identity
+    let autoRule = ArchiveOrganizationRule(id: UUID().uuidString, accountID: account.id, match: .any,
+                                               keywords: [autoName], folder: .init(relative: theme, identity: autoIdentity), enabled: true)
+    var ruleSaved = false
+    worker.saveOrganizationRule(autoRule) { if case .success = $0 { ruleSaved = true } }
+    try wait("保存新文件规则") { ruleSaved }
+    for name in [autoName, unknownName] { try Data("synthetic".utf8).write(to: month.appendingPathComponent(name)) }
+    worker.wake()
+    let autoTarget = archive.appendingPathComponent(theme).appendingPathComponent(autoName)
+    try wait("按规则移动新归档") {
+        fileInfo(autoTarget.path) != nil && fileInfo(archive.appendingPathComponent(unknownName).path) != nil
+    }
+    guard try readFileInfo(autoTarget.path)?.identity == readFileInfo(month.appendingPathComponent(autoName).path)?.identity,
+          fileInfo(archive.appendingPathComponent(manualName).path) != nil,
+          fileInfo(archive.appendingPathComponent(suggestedName).path) != nil else {
+        throw SyncError.message("自动归类影响了归档身份或旧文件范围")
+    }
+    print("隔离后台自动整理：命中规则后移入已有目录，保留微信原件和未匹配归档")
+    let manual = ManualOrganizationWindow(worker: worker, classifier: classifier, batchClassifier: { names, route in
+        var suggestions: [Int: ArchiveTopicSuggestion] = [:]
+        for (index, name) in names.enumerated() {
+            let topic = try await classifier(name, route)
+            suggestions[index + 1] = topic.map(ArchiveTopicSuggestion.topic) ?? .unknown
+        }
+        return suggestions
+    })
+    try manual.reviewScopeAndMove(fileName: manualName, destination: nested, suggestedName: suggestedName,
+                                  topic: suggestedTheme, screenshot: screenshot)
+    let manualTarget = archive.appendingPathComponent(nested).appendingPathComponent(manualName)
+    let suggestedTarget = archive.appendingPathComponent(suggestedTheme).appendingPathComponent(suggestedName)
+    guard try readFileInfo(manualTarget.path)?.identity == readFileInfo(month.appendingPathComponent(manualName).path)?.identity,
+          try readFileInfo(suggestedTarget.path)?.identity == readFileInfo(month.appendingPathComponent(suggestedName).path)?.identity else {
+        throw SyncError.message("手动整理未保留原归档硬链接")
+    }
+
+    var disabledAutomatic = false
+    worker.setTopicRoute(fixtureRoute, automaticallyOrganize: false) {
+        if case .success = $0 { disabledAutomatic = true }
+    }
+    try wait("关闭合成样本的自动归类") { disabledAutomatic }
+    let names = (1...160).map { String(format: "可信数据空间-批量样本-%03d.pdf", $0) }
+    for name in names { try Data().write(to: month.appendingPathComponent(name)) }
+    worker.wake()
+    try wait("为批量识别准备 160 份临时归档") { names.allSatisfy { fileInfo(archive.appendingPathComponent($0).path) != nil } }
+    let probe = ManualTopicBatchFixture()
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    let missing = names[0], invalid = names[1], empty = names[2]
+    let batchWindow = ManualOrganizationWindow(worker: worker, classifier: { name, _ in
+        await probe.retry(name)
+        if name == invalid { throw MagpieTopicError.invalidOutput }
+        return "可信数据空间"
+    }, batchClassifier: { files, _ in
+        let index = await probe.batch(of: files.count)
+        if index == 2 { for await _ in gate.stream { break } }
+        return Dictionary(uniqueKeysWithValues: files.enumerated().compactMap { offset, name in
+            if name == missing { return nil }
+            let suggestion: ArchiveTopicSuggestion = name == invalid ? .unavailable : name == empty ? .unknown : .topic("可信数据空间")
+            return (offset + 1, suggestion)
+        })
+    })
+    let topicDB = try SQLiteConnection(url: sessionFolder.appendingPathComponent("topic-suggestions.sqlite"), readOnly: true)
+    func cachedBatchCount() throws -> Int32 {
+        try topicDB.scalar("SELECT count(*) FROM suggestions WHERE filename LIKE '%-批量样本-%'")
+    }
+    try batchWindow.reviewBatchGeneration(accountID: account.id, sampleCount: names.count) {
+        guard try cachedBatchCount() == 48 else { throw SyncError.message("第一批建议在启动下一批前未保存") }
+        gate.continuation.yield(())
+    }
+    var calls: ([Int], [String])?
+    Task { @MainActor in calls = await probe.calls() }
+    try wait("读取临时模型调用顺序") { calls != nil }
+    guard calls?.0 == [50, 50, 50, 10], calls?.1 == [missing, invalid], try cachedBatchCount() == 159 else {
+        throw SyncError.message("批次数量、补跑范围或最终缓存不符")
+    }
+    print("隔离手动主题识别：160 份按 50／50／50／10 发送，每批先保存再继续，仅单独补跑缺失和无效的条目")
+}
+
+private actor ManualTopicBatchFixture {
+    private var batches: [Int] = []
+    private var retries: [String] = []
+
+    func batch(of size: Int) -> Int {
+        batches.append(size)
+        return batches.count
+    }
+    func retry(_ name: String) { retries.append(name) }
+    func calls() -> ([Int], [String]) { (batches, retries) }
+}
 fileprivate extension DesktopController {
+    @available(macOS 14.4, *)
+    static func reviewHistoricalArchive(output: URL) throws {
+        let fm = FileManager.default
+        let base = try canonicalDirectory(fm.temporaryDirectory).appendingPathComponent("wechat-history-window-" + UUID().uuidString)
+        let source = base.appendingPathComponent("xwechat_files/sample_history/msg/file")
+        let month = source.appendingPathComponent("2026-11")
+        let root = base.appendingPathComponent("归档")
+        let database = base.appendingPathComponent("state.sqlite")
+        defer { try? fm.removeItem(at: base) }
+        for folder in [month, root, output] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+        for number in 1...75 {
+            let title = number > 70 ? "会议纪要" : "项目资料"
+            let file = month.appendingPathComponent(String(format: "%@-%03d.pdf", title, number))
+            try Data("fixture".utf8).write(to: file)
+        }
+        for number in 1...6 { try Data().write(to: month.appendingPathComponent("项目-草稿-\(number).txt")) }
+        try Data().write(to: month.appendingPathComponent("项目-会议录像.MP4"))
+        for number in 1...4 { try Data().write(to: month.appendingPathComponent("项目-已归档样本-\(number).pdf")) }
+        let missingName = "项目-待恢复样本.pdf"
+        try Data().write(to: month.appendingPathComponent(missingName))
+        try Data().write(to: month.appendingPathComponent("其他-随手记.txt"))
+        func isolatedSession() throws -> ApplicationSession {
+            try ApplicationSession(database: database, rootAuthorization: { DirectoryLease(url: $0.url) },
+                sourceAuthorization: { DirectoryLease(url: $0.sourceURL) }, settleSeconds: 0)
+        }
+        do {
+            let seed = try isolatedSession()
+            try seed.store.enableArchive()
+            let manager = AccountManager(repository: seed.store.accounts)
+            try manager.configureRoot(root, bookmark: nil)
+            let account = try manager.add(source: source, name: "示例工作账号", bookmark: nil)
+            try seed.setArchiveExclusions(ArchiveExclusions(keywords: ["草稿"], fileExtensions: ["mp4"]))
+            let calendar = Calendar(identifier: .gregorian)
+            guard let start = calendar.date(from: DateComponents(year: 2026, month: 11, day: 1)),
+                  let end = calendar.date(from: DateComponents(year: 2026, month: 11, day: 30)) else {
+                throw SyncError.message("临时历史日期无效")
+            }
+            let preview = try seed.previewHistoricalArchive(accountID: account.id,
+                filter: HistoricalArchiveFilter(start: start, end: end, includeKeywords: ["已归档样本", "待恢复样本"]))
+            _ = try seed.startHistoricalArchive(preview)
+            for _ in 0..<25 {
+                try seed.scan()
+                if try seed.store.historicalBatchProgress()?.state == .completed { break }
+            }
+            guard try seed.store.historicalBatchProgress()?.archived == 5 else { throw SyncError.message("临时已有归档准备失败") }
+            try fm.removeItem(at: root.appendingPathComponent(account.archiveRelative).appendingPathComponent(missingName))
+        }
+        let worker = DesktopWorker(makeSession: isolatedSession, scanInterval: 0.05)
+        worker.historicalFixtureTurnDelay = 0.03
+        let controller = DesktopController(worker: worker)
+        defer {
+            controller.historicalWindow?.window?.close(); controller.window?.close()
+            var stopped = false
+            worker.stop { stopped = true }
+            let deadline = Date().addingTimeInterval(3)
+            while !stopped && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+        }
+        controller.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        let deadline = Date().addingTimeInterval(8)
+        while controller.snapshot?.accounts.isEmpty != false && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        controller.showSettings(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        controller.window.appearance = NSAppearance(named: .aqua)
+        guard controller.more.menu?.items.contains(where: { $0.action == #selector(openHistoricalArchive(_:)) }) == false else {
+            throw SyncError.message("更多操作仍有历史补归档入口")
+        }
+        controller.window.contentView!.layoutSubtreeIfNeeded()
+        let button = controller.historicalArchiveButton!
+        let archiveY = button.convert(button.bounds, to: controller.syncSection).midY
+        let syncY = controller.syncSwitch.convert(controller.syncSwitch.bounds, to: controller.syncSection).midY
+        let belowSync = controller.syncSection.isFlipped ? archiveY > syncY : archiveY < syncY
+        guard button.isDescendant(of: controller.syncSection), belowSync else {
+            throw SyncError.message("历史补归档入口应位于文件同步区的同步新文件下方")
+        }
+        func openFromSyncSection(_ state: HistoricalBatchState?) throws {
+            let expected = state == nil ? "选择范围…" : "查看进度…"
+            guard button.isEnabled, button.title == expected else {
+                throw SyncError.message("历史补归档入口应显示「\(expected)」")
+            }
+            if controller.historicalWindow == nil || state == .paused {
+                controller.window.makeKeyAndOrderFront(nil)
+                let filename = state == .paused ? "history-entry-progress.png" : "history-entry-range.png"
+                try captureFixtureWindow(controller.window, to: output.appendingPathComponent(filename))
+            }
+            button.performClick(nil)
+            guard controller.historicalWindow?.window?.isVisible == true else {
+                throw SyncError.message("不能从文件同步区打开历史补归档")
+            }
+        }
+        try openFromSyncSection(nil)
+        guard let history = controller.historicalWindow else { throw SyncError.message("未创建临时历史补归档窗口") }
+        try history.exerciseFixture(source: source, output: output, reopen: openFromSyncSection)
+        print("隔离历史补归档界面：文件同步区入口、按钮随批次切换、检查归档范围、摘要、明细、确认、暂停和续做均通过")
+    }
+
+    static func reviewArchiveRestore(temporary: URL, screenshot: URL?) throws {
+        let base = temporary.appendingPathComponent("rearchive-fixture")
+        let source = base.appendingPathComponent("xwechat_files/sample_restore/msg/file")
+        let month = source.appendingPathComponent("2026-11")
+        let root = base.appendingPathComponent("归档")
+        let database = base.appendingPathComponent("state.sqlite")
+        let fm = FileManager.default
+        for folder in [month, root] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let selectedNames = ["会议纪要-01.pdf", "会议纪要-02.pdf"]
+        let remainingNames = (1...53).map { String(format: "示例资料-%02d.docx", $0) }
+        let movedName = "已移动的归档.pdf"
+        let names = selectedNames + remainingNames + [movedName]
+        let relocated = base.appendingPathComponent(movedName)
+        func isolatedSession() throws -> ApplicationSession {
+            try ApplicationSession(database: database, rootAuthorization: { DirectoryLease(url: $0.url) },
+                sourceAuthorization: { DirectoryLease(url: $0.sourceURL) }, settleSeconds: 0)
+        }
+        let account: Account
+        do {
+            let seed = try isolatedSession()
+            try seed.store.enableArchive()
+            let manager = AccountManager(repository: seed.store.accounts)
+            try manager.configureRoot(root, bookmark: nil)
+            account = try manager.add(source: source, name: "示例账号", bookmark: nil)
+            for name in names { try Data(name.utf8).write(to: month.appendingPathComponent(name)) }
+            for _ in 0..<3 { try seed.scan() }
+            guard try seed.snapshot().restorableArchives[account.id]?.isEmpty != false else {
+                throw SyncError.message("重新归档样本初始状态不符")
+            }
+            let archive = root.appendingPathComponent(account.archiveRelative)
+            for name in selectedNames + remainingNames { try fm.removeItem(at: archive.appendingPathComponent(name)) }
+            try fm.moveItem(at: archive.appendingPathComponent(movedName), to: relocated)
+        }
+        let worker = DesktopWorker(makeSession: isolatedSession, scanInterval: 0.05)
+        let controller = DesktopController(worker: worker)
+        defer {
+            if let sheet = controller.window?.attachedSheet { controller.window.endSheet(sheet) }
+            controller.window?.close()
+            var stopped = false
+            worker.stop { stopped = true }
+            let deadline = Date().addingTimeInterval(3)
+            while !stopped && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+        }
+        controller.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        let deadline = Date().addingTimeInterval(8)
+        while controller.snapshot?.restorableArchives[account.id]?.count != 56 && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        guard controller.snapshot?.restorableArchives[account.id]?.count == 56 else {
+            throw SyncError.message("未模拟出移动期间的暂时缺失状态")
+        }
+        let newLocation = root.appendingPathComponent(account.archiveRelative).appendingPathComponent("已改名.pdf")
+        try fm.moveItem(at: relocated, to: newLocation)
+        controller.showSettings(nil)
+        guard let menuItem = controller.more.menu?.item(withTitle: ArchiveRestoreWindow.menuTitle), menuItem.isEnabled,
+              let action = menuItem.action, NSApp.sendAction(action, to: menuItem.target, from: menuItem) else {
+            throw SyncError.message("无法从更多操作打开重新归档窗口")
+        }
+        let openedBy = Date().addingTimeInterval(8)
+        while controller.archiveRestoreWindow == nil && Date() < openedBy {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        guard controller.snapshot?.restorableArchives[account.id]?.count == 55,
+              let picker = controller.archiveRestoreWindow, let sheet = picker.window, sheet.sheetParent === controller.window else {
+            throw SyncError.message("重新归档窗口未能排除已经移动或改名的文件")
+        }
+        try picker.exerciseFixture {
+            if let screenshot, #available(macOS 14.4, *) { try captureFixtureWindow(sheet, to: screenshot) }
+        }
+        let finishBy = Date().addingTimeInterval(8)
+        while controller.snapshot?.restorableArchives[account.id]?.count != 53 && Date() < finishBy {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        let archive = root.appendingPathComponent(account.archiveRelative)
+        guard controller.snapshot?.restorableArchives[account.id]?.count == 53,
+              try readFileInfo(newLocation.path)?.identity == readFileInfo(month.appendingPathComponent(movedName).path)?.identity,
+              !fm.fileExists(atPath: archive.appendingPathComponent(movedName).path),
+              try selectedNames.allSatisfy({ name in
+                  let original = try readFileInfo(month.appendingPathComponent(name).path)
+                  return try original != nil && original == readFileInfo(archive.appendingPathComponent(name).path)
+              }),
+              remainingNames.allSatisfy({ !fm.fileExists(atPath: archive.appendingPathComponent($0).path) }) else {
+            throw SyncError.message("重新归档没有仅处理选中的两份样本")
+        }
+        print("隔离重新归档界面：已移动并改名的归档未列入；55 份缺失归档只补回选中的 2 份")
+    }
+
     func reviewSettingsShortcut() throws {
         guard let item = statusItem.menu?.item(withTitle: "设置"), item.keyEquivalent == ",",
               item.keyEquivalentModifierMask == .command,
@@ -1212,7 +1916,7 @@ fileprivate extension DesktopController {
         }
     }
 
-    static func reviewInlineSetup(temporary: URL) throws {
+    static func reviewInlineSetup(temporary: URL, exclusionsScreenshot: URL?, organizationScreenshot: URL?) throws {
         let base = temporary.appendingPathComponent("inline-setup")
         let parent = base.appendingPathComponent("xwechat_files")
         let root = base.appendingPathComponent("保存目录")
@@ -1236,6 +1940,7 @@ fileprivate extension DesktopController {
             return session
         }, scanInterval: 0.2)
         let fakeBookmark = Data("test-parent-grant".utf8)
+        let fixtureRoute = MagpieTopicRoute(model: "codex/gpt-5.6-luna", accountPin: "codex/fixture-subscription")
         let controller = DesktopController(worker: worker, makeBookmark: { url in
             guard url == parent || url == root else { throw SyncError.message("测试书签只能用于临时样本") }
             return fakeBookmark
@@ -1244,7 +1949,7 @@ fileprivate extension DesktopController {
                 throw SyncError.message("临时父目录授权不可用")
             }
             return DirectoryLease(url: parent)
-        })
+        }, readTopicModels: { [MagpieTopicOption(route: fixtureRoute, accountLabel: "示例订阅")] })
         defer { controller.window?.close(); worker.stop {} }
         func wait(_ message: String, _ condition: () -> Bool) throws {
             let deadline = Date().addingTimeInterval(5)
@@ -1347,6 +2052,43 @@ fileprivate extension DesktopController {
         precondition(controller.setupGroup.isHidden && controller.reauthorizeWeChat.isHidden)
         try wait("添加第二个账号后未恢复等待新文件") { controller.status.stringValue == "等待新文件" }
 
+        try controller.reviewFileOrganization(route: fixtureRoute, screenshot: organizationScreenshot)
+        controller.showPage(.general)
+        guard let editRules = controller.actionButtons.first(where: { $0.action == #selector(editArchiveExclusions(_:)) }) else {
+            throw SyncError.message("通用设置缺少归档排除入口")
+        }
+        func editExclusions(keywords: String, suffixes: String, action: String, capture: Bool = false) throws {
+            editRules.performClick(nil)
+            try wait("归档排除窗口没有打开") { controller.window.attachedSheet != nil }
+            func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+            guard let sheet = controller.window.attachedSheet, let content = sheet.contentView else {
+                throw SyncError.message("归档排除窗口缺少内容")
+            }
+            let views = descendants(content)
+            let editors = views.compactMap { $0 as? NSTextView }
+            guard let keywordInput = editors.first(where: { $0.identifier?.rawValue == "archiveKeywords" }),
+                  let suffixInput = editors.first(where: { $0.identifier?.rawValue == "archiveExtensions" }),
+                  let button = views.compactMap({ $0 as? NSButton }).first(where: { $0.title == action }) else {
+                throw SyncError.message("归档排除窗口缺少输入框或操作按钮")
+            }
+            keywordInput.string = keywords
+            suffixInput.string = suffixes
+            if capture, let exclusionsScreenshot, #available(macOS 14.4, *) {
+                try captureFixtureWindow(controller.window, to: exclusionsScreenshot)
+            }
+            button.performClick(nil)
+            try wait("归档排除窗口没有关闭") { controller.window.attachedSheet == nil && !controller.busy }
+        }
+        let reader = try ContentRepository(url: database, readOnly: true)
+        let savedRules = ArchiveExclusions(keywords: ["草稿", "临时"], fileExtensions: ["zip", "mp4"])
+        try editExclusions(keywords: "草稿\n临时", suffixes: "zip\nmp4", action: "保存", capture: true)
+        try wait("归档排除设置没有保存到临时数据库") { (try? reader.archiveExclusions()) == savedRules }
+        try editExclusions(keywords: "不保存", suffixes: "pdf", action: "取消")
+        guard try reader.archiveExclusions() == savedRules else {
+            throw SyncError.message("取消编辑改变了归档排除设置")
+        }
+        controller.showPage(.accounts)
+
         try Data().write(to: expired)
         try wait("授权失效没有反映在状态中") { controller.snapshot?.unavailableSources.count == 1 }
         precondition(controller.reauthorizeWeChat.isHidden, "另一个账号的授权错误不应影响当前账号")
@@ -1354,7 +2096,7 @@ fileprivate extension DesktopController {
         let firstID = controller.snapshot!.accounts.first { $0.source == first.path }!.id
         let firstItem = controller.accountPicker.itemArray.first { $0.representedObject as? String == firstID }!
         precondition(firstItem.title.hasSuffix("（需要处理）") && !controller.menuProblem.isHidden)
-        controller.showPage(1)
+        controller.showPage(.general)
         precondition(NSApp.sendAction(controller.menuProblem.action!, to: controller.menuProblem.target, from: controller.menuProblem))
         precondition(controller.account?.id == firstID && !controller.accountPage.isHidden)
         precondition(!controller.reauthorizeWeChat.isHidden)
@@ -1420,9 +2162,256 @@ fileprivate extension DesktopController {
         render(good, error: nil)
     }
 
+    static func reviewArchiveRules(temporary: URL, manualScreenshot: URL?, automaticScreenshot: URL?,
+                                   interactive: Bool = false, autoClose: Bool = false) throws {
+        let trial = temporary.appendingPathComponent("archive-rule-review")
+        let source = trial.appendingPathComponent("xwechat_files/示例账号/msg/file")
+        let month = source.appendingPathComponent("2026-12")
+        let root = trial.appendingPathComponent("归档目录")
+        let database = trial.appendingPathComponent("state.sqlite")
+        for folder in [root, month] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let old = "晋中数据直达-旧材料.pdf"
+        let picked = "采购合同-盖章版.pdf"
+        let localDraftFile = "法人库-补充说明.docx"
+        let folderSample = "专题资料-会议安排.pdf"
+        let archive: URL
+        let accountID: String
+        func makeSession() throws -> ApplicationSession {
+            try ApplicationSession(database: database, rootAuthorization: { DirectoryLease(url: $0.url) },
+                                   sourceAuthorization: { DirectoryLease(url: $0.sourceURL) }, settleSeconds: 0)
+        }
+        func write(_ filename: String) throws {
+            try Data("isolated sample".utf8).write(to: month.appendingPathComponent(filename))
+        }
+        do {
+            let setup = try makeSession()
+            try setup.store.enableArchive()
+            let manager = AccountManager(repository: setup.store.accounts)
+            try manager.configureRoot(root, bookmark: nil)
+            let account = try manager.add(source: source, name: "示例账号", bookmark: nil)
+            accountID = account.id
+            archive = root.appendingPathComponent(account.archiveRelative)
+            for name in ["数据直达", "合同", "法人库"] {
+                try FileManager.default.createDirectory(at: archive.appendingPathComponent(name), withIntermediateDirectories: false)
+            }
+            for name in [old, picked, localDraftFile, folderSample, "会议纪要.docx", "公证服务-接口说明.pdf"] { try write(name) }
+            try setup.scan(); try setup.scan()
+        }
+        let route = MagpieTopicRoute(model: "codex/gpt-5.6-luna", accountPin: "codex/fixture-subscription")
+        let worker = DesktopWorker(makeSession: makeSession, scanInterval: 0.15)
+        let controller = DesktopController(worker: worker,
+            readTopicModels: { [MagpieTopicOption(route: route, accountLabel: "示例订阅")] },
+            draftGenerator: { sentence, folders, defaultID, selectedRoute in
+                guard selectedRoute == route else { throw SyncError.message("使用了错误的合成模型") }
+                if sentence.contains("晋中数据直达"), sentence.contains("临汾数据直达"),
+                   let dest = folders.firstIndex(of: "数据直达") {
+                    return try MagpieTopics.parseRuleDraft(
+                        #"{"match":"any","keywords":["晋中数据直达","临汾数据直达"],"destination":\#(dest + 1)}"#,
+                        folderCount: folders.count)
+                }
+                if sentence.contains("采购"), sentence.contains("盖章"), let defaultID,
+                   folders[defaultID - 1] == "合同" {
+                    return try MagpieTopics.parseRuleDraft(
+                        #"{"match":"all","keywords":["采购","盖章"],"destination":\#(defaultID)}"#,
+                        folderCount: folders.count)
+                }
+                throw SyncError.message("合成草稿的请求或目录不符")
+            })
+        defer { controller.window?.close(); worker.stop {} }
+        func wait(_ message: String, _ condition: () -> Bool) throws {
+            let until = Date().addingTimeInterval(6)
+            while !condition(), Date() < until { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+            guard condition() else { throw SyncError.message("隔离规则验收：\(message)") }
+        }
+        controller.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        controller.showSettings(nil)
+        try wait("合成账号加载") { controller.snapshot?.accounts.count == 1 }
+        controller.showPage(.organization)
+        try wait("自动整理可新建规则") { controller.rulesView.fixtureCanCreate && controller.topicSettings.refresh.isEnabled }
+        controller.topicSettings.refresh.performClick(nil)
+        try wait("读取合成模型") { controller.topicSettings.model.numberOfItems == 2 && controller.topicSettings.model.isEnabled }
+        controller.topicSettings.model.selectItem(at: 1)
+        controller.topicSettings.model.sendAction(controller.topicSettings.model.action, to: controller.topicSettings.model.target)
+        try wait("保存合成模型") { controller.topicSettings.disconnect.isEnabled }
+        if interactive {
+            controller.showManualOrganization(nil)
+            controller.window.title = "微信文件同步 · 示例文件"
+            let preview = controller.window!
+            let observer = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
+                                 object: preview, queue: nil) { _ in
+                NSApp.stop(nil)
+                if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [],
+                                                  timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) {
+                    NSApp.postEvent(event, atStart: true)
+                }
+            }
+            defer { NotificationCenter.default.removeObserver(observer) }
+            print("已打开「文件整理 · 示例文件」。关闭窗口可返回终端。")
+            fflush(stdout)
+            if autoClose { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { preview.performClose(nil) } }
+            NSApp.run()
+            return
+        }
+        controller.rulesView.createFixtureRule()
+        try wait("设置页打开规则草稿") { controller.ruleEditor.fixtureSheet != nil }
+        controller.ruleEditor.generateFixtureDraft("文件名包含晋中数据直达或临汾数据直达，移到数据直达")
+        try wait("生成任一关键词草稿") { controller.ruleEditor.fixtureDraftReady }
+        if let automaticScreenshot, #available(macOS 14.4, *) {
+            try captureFixtureWindow(controller.window, to: automaticScreenshot.deletingPathExtension().appendingPathExtension("draft.png"))
+        }
+        controller.ruleEditor.saveFixtureDraft()
+        try wait("自动整理页显示保存的规则") { controller.rulesView.fixtureRules.count == 1 }
+        let first = controller.rulesView.fixtureRules[0]
+        guard first.match == .any, first.keywords == ["晋中数据直达", "临汾数据直达"], first.folder.relative == "数据直达",
+              fileInfo(archive.appendingPathComponent(old).path) != nil else { throw SyncError.message("规则草稿或历史归档范围不符") }
+
+        controller.showPage(.general)
+        let menuItem = controller.statusItem.menu!.item(withTitle: "手动整理…")!
+        _ = NSApp.sendAction(menuItem.action!, to: menuItem.target, from: menuItem)
+        guard let manual = controller.organizationWindow, manual.view.window === controller.window,
+              controller.organizationMode.selectedSegment == 1 else { throw SyncError.message("菜单没有打开内嵌手动整理") }
+        try wait("手动页加载文件列表") { manual.fixtureFiles.contains { $0.name == picked } }
+        try manual.reviewTrashConfirmation(fileName: picked)
+        guard fileInfo(archive.appendingPathComponent(picked).path) != nil else {
+            throw SyncError.message("取消废纸篓操作后，样本归档应留在原位")
+        }
+        print("隔离手动整理窗口：废纸篓入口只在选中文件后启用，取消后保留文件和选择")
+        if let manualScreenshot, #available(macOS 14.4, *) {
+            try manual.fixtureSelectFile(picked)
+            try captureFixtureWindow(controller.window, to: manualScreenshot)
+        }
+        let finderFolder = "业务资料"
+        let newFolder = "专题资料"
+        let folderTarget = archive.appendingPathComponent("\(finderFolder)/\(newFolder)")
+        try FileManager.default.createDirectory(at: archive.appendingPathComponent(finderFolder), withIntermediateDirectories: false)
+        try manual.reviewNewFolder(fileName: folderSample, parent: finderFolder, name: newFolder,
+                                   screenshot: manualScreenshot?.deletingPathExtension().appendingPathExtension("new-folder.png")) {
+            guard fileInfo(folderTarget.path)?.directory == true,
+                  fileInfo(archive.appendingPathComponent(folderSample).path) != nil,
+                  fileInfo(folderTarget.appendingPathComponent(folderSample).path) == nil else {
+                throw SyncError.message("新建文件夹应等待用户确认后才移动归档入口")
+            }
+        }
+        try wait("确认移动后检查文件列表") { !manual.fixtureFiles.contains { $0.name == folderSample } }
+        guard let original = try readFileInfo(month.appendingPathComponent(folderSample).path),
+              try readFileInfo(folderTarget.appendingPathComponent(folderSample).path)?.identity == original.identity else {
+            throw SyncError.message("新建文件夹后移动应保留样本原件及归档身份")
+        }
+        try manual.fixtureMoveAndCreateRule(fileName: picked, folder: "合同")
+        try wait("手动移动打开共用草稿") { controller.ruleEditor.fixtureSheet != nil }
+        controller.ruleEditor.generateFixtureDraft("文件名同时包含采购和盖章，移到刚才选的文件夹")
+        try wait("生成全部关键词草稿") { controller.ruleEditor.fixtureDraftReady }
+        if let manualScreenshot, #available(macOS 14.4, *) {
+            try captureFixtureWindow(controller.window, to: manualScreenshot.deletingPathExtension().appendingPathExtension("draft.png"))
+        }
+        controller.ruleEditor.saveFixtureDraft()
+        let manualTarget = archive.appendingPathComponent("合同").appendingPathComponent(picked)
+        try wait("确认后完成手动移动") { fileInfo(manualTarget.path) != nil }
+        controller.organizationMode.selectedSegment = 0
+        controller.changeOrganizationMode(nil)
+        try wait("规则页显示两个入口创建的规则") { controller.rulesView.fixtureRules.count == 2 }
+        guard controller.rulesView.fixtureRules.contains(where: { $0.match == .all && $0.keywords == ["采购", "盖章"] }) else {
+            throw SyncError.message("手动入口未保存全部匹配条件")
+        }
+        if let automaticScreenshot, #available(macOS 14.4, *) {
+            try captureFixtureWindow(controller.window, to: automaticScreenshot)
+        }
+        controller.topicSettings.disconnect.performClick(nil)
+        try wait("断开合成模型") { controller.topicSettings.disconnect.isHidden && controller.topicSettings.refresh.isEnabled }
+        controller.showManualOrganization(nil)
+        try wait("手动页已加载且没有配置模型") {
+            manual.fixtureTopicRoute == nil && manual.fixtureFiles.contains { $0.name == localDraftFile }
+        }
+        try manual.fixtureMoveAndCreateRule(fileName: localDraftFile, folder: "法人库")
+        try wait("打开离线规则草稿") { controller.ruleEditor.fixtureSheet != nil }
+        controller.ruleEditor.generateFixtureDraft("包含法人库、法人综合库")
+        guard controller.ruleEditor.fixtureDraftReady,
+              controller.ruleEditor.fixtureKeywords == ["法人库", "法人综合库"] else {
+            throw SyncError.message("两项关键词应在无模型时生成草稿，并沿用已选目标")
+        }
+        controller.ruleEditor.saveFixtureDraft()
+        try wait("确认后移到已选的法人库文件夹") {
+            fileInfo(archive.appendingPathComponent("法人库").appendingPathComponent(localDraftFile).path) != nil
+        }
+
+        let cases: [(String, String)] = [
+            ("晋中数据直达-方案.pdf", "数据直达"), ("临汾数据直达-规范.pdf", "数据直达"),
+            ("临汾数据直达-晋中数据直达-汇报.pdf", "数据直达"),
+            ("采购盖章-合同.pdf", "合同"), ("临汾数据直达-采购盖章.pdf", ""),
+            ("采购未审-计划.pdf", ""), ("无匹配.txt", "")
+        ]
+        for (name, _) in cases { try write(name) }
+        worker.wake()
+        try wait("新文件唯一命中、重复关键词与多规则冲突") {
+            cases.allSatisfy { name, folder in fileInfo(archive.appendingPathComponent(folder).appendingPathComponent(name).path) != nil }
+        }
+        for (name, folder) in cases + [(picked, "合同"), (localDraftFile, "法人库"), (old, "")] {
+            guard try readFileInfo(archive.appendingPathComponent(folder).appendingPathComponent(name).path)?.identity
+                == readFileInfo(month.appendingPathComponent(name).path)?.identity else {
+                throw SyncError.message("归档入口和样本原件的身份不一致")
+            }
+        }
+
+        let saved = try TopicSuggestionStore(url: trial.appendingPathComponent("topic-suggestions.sqlite"))
+        let savedRules = try saved.organizationRules(accountID: accountID)
+        guard savedRules.count == 3,
+              savedRules.contains(where: { $0.match == .any && $0.folder.relative == "法人库"
+                                          && $0.keywords == ["法人库", "法人综合库"] }),
+              try saved.organizationRules(accountID: "unrelated").isEmpty, saved.route == nil else {
+            throw SyncError.message("规则未独立于模型持久化，或跨账号可见")
+        }
+        let target = archive.appendingPathComponent("数据直达")
+        try FileManager.default.moveItem(at: target, to: archive.appendingPathComponent("改名后的目标"))
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        let changedDestination = "临汾数据直达-目标变化.pdf"
+        try write(changedDestination)
+        worker.wake()
+        try wait("同名替换目标后保留原位") { fileInfo(archive.appendingPathComponent(changedDestination).path) != nil }
+        guard fileInfo(target.appendingPathComponent(changedDestination).path) == nil else {
+            throw SyncError.message("规则向身份不符的同名目录移动了文件")
+        }
+        print("隔离规则验收通过：双入口草稿、离线关键词列表、确认持久化、单/多命中、既有归档和目标身份")
+    }
+
+    func reviewFileOrganization(route: MagpieTopicRoute, screenshot: URL?) throws {
+        func wait(_ message: String, _ condition: () -> Bool) throws {
+            let deadline = Date().addingTimeInterval(5)
+            while !condition() && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+            guard condition() else { throw SyncError.message(message) }
+        }
+        guard let tab = navigation[.organization],
+              let menuItem = statusItem.menu?.item(withTitle: "手动整理…"), let menuAction = menuItem.action else {
+            throw SyncError.message("缺少文件整理侧栏或手动整理入口")
+        }
+        tab.performClick(nil)
+        try wait("自动整理页没有打开") { !self.automaticOrganization.isHidden && self.rulesView.fixtureCanCreate && self.topicSettings.refresh.isEnabled }
+        topicSettings.refresh.performClick(nil)
+        try wait("未读到合成模型") { self.topicSettings.model.isEnabled && self.topicSettings.model.numberOfItems == 2 }
+        topicSettings.model.selectItem(at: 1)
+        topicSettings.model.sendAction(topicSettings.model.action, to: topicSettings.model.target)
+        try wait("未保存合成模型") { self.topicSettings.disconnect.isEnabled }
+        organizationMode.selectedSegment = 1
+        changeOrganizationMode(nil)
+        guard let manual = organizationWindow else { throw SyncError.message("手动整理页缺失") }
+        try wait("设置窗口未加载手动整理") { manual.view.window === self.window && !manual.view.isHidden && manual.fixtureTopicRoute == route }
+        showPage(.general)
+        guard NSApp.sendAction(menuAction, to: menuItem.target, from: menuItem),
+              selectedPage == .organization, organizationMode.selectedSegment == 1,
+              manual.view.window === window else { throw SyncError.message("菜单栏没有直达设置窗口内的手动整理页") }
+        organizationMode.selectedSegment = 0
+        changeOrganizationMode(nil)
+        try wait("自动整理页没有恢复") { !self.automaticOrganization.isHidden && self.topicSettings.disconnect.isEnabled }
+        if let screenshot, #available(macOS 14.4, *) { try captureFixtureWindow(window, to: screenshot) }
+        topicSettings.disconnect.performClick(nil)
+        try wait("未断开合成模型") { self.topicSettings.disconnect.isHidden && self.topicSettings.refresh.isEnabled }
+        print("隔离界面：设置页和菜单栏都在同一窗口打开手动整理")
+    }
+
     func reviewMenuStatus() {
         let good = snapshot!
         let menu = statusItem.menu!
+        let openRootButton = actionButtons.first { $0.action == #selector(openRoot(_:)) }!
+        precondition(!menu.items.contains { $0.action == #selector(openRoot(_:)) })
         precondition(statusItem.button?.image?.isTemplate == true)
         if Bundle.main.url(forResource: "MenuBarIcon", withExtension: "pdf") != nil {
             precondition(statusItem.button?.image?.size == NSSize(width: 19, height: 19))
@@ -1430,7 +2419,7 @@ fileprivate extension DesktopController {
         precondition(menu.items.first === menuStatus && !menuStatus.isEnabled)
         let unconfigured = ApplicationSnapshot(root: nil, canChooseRoot: true, accounts: [], readOnly: [:], recoverable: [:], message: "请添加微信账号")
         render(unconfigured, error: nil)
-        precondition(menuStatus.title == "等待设置" && !accountStatus.isHidden && menuProblem.isHidden && !menuOpenRoot.isEnabled)
+        precondition(menuStatus.title == "等待设置" && !accountStatus.isHidden && menuProblem.isHidden && !openRootButton.isEnabled)
         var sample = good
         for (state, title) in [(ApplicationSyncStatus.waiting, "等待检查"), (.idle, "等待新文件"),
                                (.processing, "正在处理新文件"), (.paused, "新文件同步已暂停"), (.retrying, "正在重试")] {
@@ -1439,63 +2428,38 @@ fileprivate extension DesktopController {
             precondition(menuStatus.title == title && status.stringValue == title && menuProblem.isHidden)
         }
         render(nil, error: ApplicationSession.databaseBusyMessage)
-        precondition(menuStatus.title == "正在重试" && menuProblem.isHidden && !menuOpenRoot.isEnabled)
+        precondition(menuStatus.title == "正在重试" && menuProblem.isHidden && !openRootButton.isEnabled)
         sample.syncStatus = .savingLocationUnavailable
         render(sample, error: "保存位置授权失效")
-        precondition(menuStatus.title == "无法访问保存位置" && !menuProblem.isHidden && !menuOpenRoot.isEnabled)
+        precondition(menuStatus.title == "无法访问保存位置" && !menuProblem.isHidden && !openRootButton.isEnabled)
         precondition(NSApp.sendAction(menuProblem.action!, to: menuProblem.target, from: menuProblem))
         precondition(!generalPage.isHidden && !rootFeedback.isHidden)
         render(good, error: nil)
-        precondition(menuProblem.isHidden && rootFeedback.isHidden && menuOpenRoot.isEnabled)
-        showPage(0)
+        precondition(menuProblem.isHidden && rootFeedback.isHidden && openRootButton.isEnabled)
+        showPage(.accounts)
     }
 
     @available(macOS 14.4, *)
     func captureOwnWindow(_ output: URL) throws {
-        window.display(); window.contentView!.layoutSubtreeIfNeeded()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-        var result: Result<CGImage, Error>?
-        let windowID = CGWindowID(window.windowNumber)
-        Task { @MainActor in
-            do {
-                // This API exposes only content this process may capture without a TCC grant.
-                let content = try await SCShareableContent.currentProcess
-                guard let own = content.windows.first(where: { $0.windowID == windowID }) else {
-                    throw SyncError.message("系统未提供当前临时窗口的截图范围")
-                }
-                let filter = SCContentFilter(desktopIndependentWindow: own)
-                let config = SCStreamConfiguration()
-                config.width = Int(own.frame.width * window.backingScaleFactor)
-                config.height = Int(own.frame.height * window.backingScaleFactor)
-                config.showsCursor = false; config.ignoreShadowsSingleWindow = true
-                result = .success(try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config))
-            } catch { result = .failure(error) }
-        }
-        let deadline = Date().addingTimeInterval(10)
-        while result == nil && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
-        guard let result else { throw SyncError.message("临时窗口截图超时") }
-        let bitmap = NSBitmapImageRep(cgImage: try result.get())
-        guard let png = bitmap.representation(using: .png, properties: [:]) else { throw SyncError.message("无法编码窗口截图") }
-        try png.write(to: output)
-        print("已截取当前临时窗口：\(output.path)")
+        try captureFixtureWindow(window, to: output)
     }
 
     @available(macOS 14.4, *)
     func captureGeneralSettings(_ output: URL) throws {
-        showPage(1); window.contentView!.layoutSubtreeIfNeeded()
+        showPage(.general); window.contentView!.layoutSubtreeIfNeeded()
         try captureOwnWindow(output)
-        showPage(0)
+        showPage(.accounts)
     }
 
     func writeGeneralPreview(_ output: URL) throws {
-        showPage(1); window.contentView!.layoutSubtreeIfNeeded()
+        showPage(.general); window.contentView!.layoutSubtreeIfNeeded()
         let content = window.contentView!
         try content.dataWithPDF(inside: content.bounds).write(to: output)
         window.appearance = NSAppearance(named: .darkAqua)
         content.layoutSubtreeIfNeeded()
         try content.dataWithPDF(inside: content.bounds).write(to: output.deletingPathExtension().appendingPathExtension("dark.pdf"))
         window.appearance = nil
-        showPage(0); content.layoutSubtreeIfNeeded()
+        showPage(.accounts); content.layoutSubtreeIfNeeded()
     }
 
     func reviewSettingsLayout() throws {
@@ -1504,12 +2468,12 @@ fileprivate extension DesktopController {
             window.appearance = NSAppearance(named: appearance)
             for size in [Self.defaultSettingsSize, Self.minimumSettingsSize] {
                 window.setContentSize(size)
-                for index in [0, 1] {
-                    showPage(index); window.contentView!.layoutSubtreeIfNeeded()
-                    let page = index == 0 ? accountPage! : generalPage!
+                for selection in SettingsPage.allCases {
+                    showPage(selection); window.contentView!.layoutSubtreeIfNeeded()
+                    let page = pageView(selection)
                     guard page.frame.minY >= 0, page.frame.maxY <= page.superview!.bounds.height + 1,
                           page.arrangedSubviews.filter({ !$0.isHidden }).allSatisfy({ $0.frame.minY >= -1 && $0.frame.maxY <= page.bounds.height + 1 }) else {
-                        throw SyncError.message("设置页面超出窗口范围：\(index)")
+                        throw SyncError.message("设置页面超出窗口范围：\(selection.title)")
                     }
                     func check(_ view: NSView) throws {
                         if view.isHidden { return }
@@ -1539,13 +2503,13 @@ fileprivate extension DesktopController {
                           pageScroll.documentView!.bounds.height <= pageScroll.contentView.bounds.height + 1 else {
                         throw SyncError.message("设置初始内容未完整显示或未从顶部开始")
                     }
-                    precondition(navigation[index].state == .on && navigation[1 - index].state == .off)
-                    precondition(pageTitle.stringValue == (index == 0 ? "账号与文件" : "通用"))
+                    precondition(navigation.allSatisfy { page, button in button.state == (page == selection ? .on : .off) })
+                    precondition(pageTitle.stringValue == selection.title)
                 }
             }
         }
         window.appearance = nil
-        window.setContentSize(Self.defaultSettingsSize); showPage(0)
+        window.setContentSize(Self.defaultSettingsSize); showPage(.accounts)
         window.contentView!.layoutSubtreeIfNeeded()
         precondition(accountPicker.titleOfSelectedItem == "sample_account_2070")
         precondition(syncSwitch.state == .on && syncSwitch.isEnabled)
@@ -1571,11 +2535,14 @@ fileprivate extension DesktopController {
         status.stringValue = "临时预览 · 操作不会写入配置"
         statusItem.button?.toolTip = "临时样本界面预览"
         // Preserve normal control appearance while removing every action that can reach real configuration.
-        for control in actionButtons.map({ $0 as NSControl }) + [syncSwitch, login, more] { control.target = nil; control.action = nil }
+        let topicControls: [NSControl] = [organizationMode, topicSettings.model, topicSettings.refresh, topicSettings.disconnect]
+        for control in actionButtons.map({ $0 as NSControl }) + [syncSwitch, login, more] + topicControls {
+            control.target = nil; control.action = nil
+        }
         for item in more.menu?.items.dropFirst() ?? [] { item.isEnabled = false; item.target = nil; item.action = nil }
         accountPicker.target = nil; accountPicker.action = nil
         statusItem.menu?.autoenablesItems = false
-        if let item = statusItem.menu?.items.first(where: { $0.action == #selector(openRoot(_:)) }) {
+        for item in statusItem.menu?.items ?? [] where item.action == #selector(showManualOrganization(_:)) {
             item.isEnabled = false; item.target = nil; item.action = nil
         }
         precondition(actionButtons.allSatisfy { $0.target == nil && $0.action == nil })
@@ -1600,6 +2567,9 @@ private func desktopWorkerReviewTest(temporary: URL) throws {
     let root = temporary.appendingPathComponent("worker-root")
     let source = temporary.appendingPathComponent("worker-source")
     for url in [root, source] { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+    let month = source.appendingPathComponent("2026-11")
+    try FileManager.default.createDirectory(at: month, withIntermediateDirectories: false)
+    for number in 0..<12 { try Data("history".utf8).write(to: month.appendingPathComponent("history-\(number).txt")) }
     let database = temporary.appendingPathComponent("worker-state/state.sqlite")
     let worker = DesktopWorker(makeSession: {
         let session = try ApplicationSession(database: database, rootAuthorization: { DirectoryLease(url: $0.url) }, sourceAuthorization: { DirectoryLease(url: $0.sourceURL) })
@@ -1612,9 +2582,11 @@ private func desktopWorkerReviewTest(temporary: URL) throws {
     }, scanInterval: 0.2)
     var healthy = false, databaseBusy = false, readFailed = false, corruptCompleted = false
     var lastMessage: String?
+    var history: HistoricalBatchProgress?
     worker.update = { value, error in
         lastMessage = error ?? value?.message
         healthy = value?.syncStatus == .idle && error == nil
+        history = value?.historicalArchive
         if value == nil && error == ApplicationSession.databaseBusyMessage { databaseBusy = true }
         if value == nil && error?.contains("状态读取失败") == true { readFailed = true }
     }
@@ -1628,6 +2600,24 @@ private func desktopWorkerReviewTest(temporary: URL) throws {
     }
     worker.start()
     try wait("启动并完成首次扫描") { healthy }
+    var batch: String?
+    worker.perform({ session in
+        guard let account = try session.store.accounts.accounts().first else { throw SyncError.message("缺少临时账号") }
+        let dates = ISO8601DateFormatter()
+        guard let start = dates.date(from: "2026-11-01T00:00:00Z"), let end = dates.date(from: "2026-11-30T00:00:00Z") else {
+            throw SyncError.message("临时批次日期无效")
+        }
+        let preview = try session.previewHistoricalArchive(accountID: account.id,
+            filter: HistoricalArchiveFilter(start: start, end: end, timeZone: .gmt))
+        let id = try session.startHistoricalArchive(preview)
+        try session.pauseHistoricalArchive(id)
+        return id
+    }) { result in batch = try? result.get() }
+    try wait("批次开始后暂停") { batch != nil && history?.state == .paused && history?.processed == 0 }
+    guard let batch else { throw SyncError.message("临时批次未保存") }
+    worker.perform({ try $0.resumeHistoricalArchive(batch) }) { _ in }
+    try wait("无窗口时继续处理批次") { history?.state == .completed && history?.archived == 12 }
+
     let blocker = try SQLiteConnection(url: database)
     try blocker.execute("BEGIN EXCLUSIVE TRANSACTION")
     do {

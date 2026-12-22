@@ -7,6 +7,7 @@ func runContentCommand(_ command: Command, store: ContentRepository) throws {
         for account in try store.accounts.accounts() where selected == nil || account.id == selected {
             print("账号 \(account.id) \(account.name)")
             for issue in try store.issues(account.id) { print("需要检查 \(issue.relative)：\(issue.message)") }
+            for skip in try store.archiveExclusionSkips(account.id) { print("已跳过 \(skip.relative) · \(skip.match.detail)") }
             for entity in try store.entities(account.id) {
                 print("实体 \(entity.id) [\(entity.status.rawValue)] \(entity.relative)")
             }

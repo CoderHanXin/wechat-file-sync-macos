@@ -14,10 +14,11 @@ binary="$app/Contents/MacOS/WeChatFileSync"
 codesign --verify --strict "$app"
 # Account setup uses renamex_np only for its own new directory. No old file swap,
 # permission policy or symlink recovery entry points may survive in either slice.
+# Organization uses renameatx_np with RENAME_EXCL for an archive-side move.
 for arch in arm64 x86_64; do
     nm -arch "$arch" -u "$binary" > "$fixture/$arch.symbols"
     grep -Eq '(^| )_linkat$' "$fixture/$arch.symbols"
-    if grep -Eq '(^| )_(f?chmod(at)?|unlink(at)?|symlink(at)?|f?setxattr|renameatx_np)$' "$fixture/$arch.symbols"; then exit 1; fi
+    if grep -Eq '(^| )_(f?chmod(at)?|unlink(at)?|symlink(at)?|f?setxattr)$' "$fixture/$arch.symbols"; then exit 1; fi
 done
 case "$(xcrun lipo -archs "$binary")" in "arm64 x86_64"|"x86_64 arm64") ;; *) exit 1 ;; esac
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = 0xRock3.WechatFileSync

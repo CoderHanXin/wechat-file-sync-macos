@@ -15,6 +15,7 @@ struct ApplicationSnapshot: Equatable {
     var unavailableSources: Set<String> = []
     var syncStatus: ApplicationSyncStatus = .waiting
     var accountIssues: [String: String] = [:]
+    var historicalArchive: HistoricalBatchProgress? = nil
 }
 
 /// The desktop worker calls this on one serial queue; UI callbacks never use its connection.
@@ -33,7 +34,10 @@ final class ApplicationSession {
     private var unavailableSources: Set<String> = []
     private var syncStatus: ApplicationSyncStatus = .waiting
     private var accountIssues: [String: String] = [:]
+    private var historicalArchiveRunning = false
+    private(set) var historicalContinuationReady = false
     private(set) var message = "尚未检查目录"
+    var didCreateArchive: ((NewArchiveForTopics) -> Void)?
 
     init(database: URL, rootAuthorization: @escaping (ManagedRoot) throws -> DirectoryLease,
          sourceAuthorization: @escaping (Account) throws -> DirectoryLease, intake: ReceiptIntake = .weChat,
@@ -44,6 +48,9 @@ final class ApplicationSession {
         self.rootAuthorization = rootAuthorization; self.sourceAuthorization = sourceAuthorization
         self.intake = intake
         self.settleSeconds = settleSeconds
+        if let batch = try store.historicalBatchProgress(), batch.state == .running {
+            try store.setHistoricalBatchPaused(batch.id, paused: true)
+        }
     }
 
     /// Called before the desktop timer is created, even for a paused account.
@@ -63,10 +70,11 @@ final class ApplicationSession {
         try store.enableHardLinks()
     }
 
-    var due: Bool { !halted && (coordinator?.due ?? true) }
+    var due: Bool { !halted && (historicalArchiveRunning || (coordinator?.due ?? true)) }
     func wake() { coordinator?.wake() }
 
     func scan() throws {
+        historicalContinuationReady = false
         guard !halted else { return }
         var failureStatus = ApplicationSyncStatus.needsAttention
         do {
@@ -93,8 +101,12 @@ final class ApplicationSession {
                     setupErrors.append("\(setup.account.name)：\(error)")
                 } catch { setupErrors.append("\(setup.account.name)：\(error)") }
             }
-            if coordinator == nil { coordinator = ContentCoordinator(store: store, intake: intake, settleSeconds: settleSeconds, authorize: sourceAuthorization) }
+            if coordinator == nil {
+                coordinator = ContentCoordinator(store: store, intake: intake, settleSeconds: settleSeconds,
+                    didCreateArchive: { [weak self] in self?.didCreateArchive?($0) }, authorize: sourceAuthorization)
+            }
             let report = try coordinator!.scan()
+            if historicalArchiveRunning { try advanceHistoricalArchive(after: report) }
             unavailableSources = Set(report.accounts.filter(\.sourceUnavailable).map(\.accountID))
             let accountMessages = report.accounts.map { result in
                 var messages = result.error.map { [$0] } ?? []
@@ -169,15 +181,117 @@ final class ApplicationSession {
         message = "设置已保存，等待下一次检查"
     }
 
+    func setArchiveExclusions(_ rules: ArchiveExclusions) throws {
+        try change { try $0.setArchiveExclusions(rules) }
+    }
+
+    func startHistoricalArchive(_ confirmed: HistoricalArchivePreview) throws -> String {
+        guard !halted else { throw SyncError.message("同步状态需要检查，暂时无法开始补归档") }
+        let id = try store.startHistoricalBatch(confirmed)
+        historicalArchiveRunning = true
+        return id
+    }
+
+    func pauseHistoricalArchive(_ id: String) throws {
+        try store.setHistoricalBatchPaused(id, paused: true)
+        historicalArchiveRunning = false
+    }
+
+    func resumeHistoricalArchive(_ id: String) throws {
+        guard !halted else { throw SyncError.message("同步状态需要检查，暂时无法继续补归档") }
+        try store.setHistoricalBatchPaused(id, paused: false)
+        historicalArchiveRunning = true
+    }
+
+    private func advanceHistoricalArchive(after report: CoordinatorReport) throws {
+        guard let batch = try store.historicalBatchProgress(), batch.state == .running, let coordinator else {
+            historicalArchiveRunning = false
+            return
+        }
+        let account = report.accounts.first { $0.accountID == batch.accountID }
+        guard let worker = coordinator.archiveWorker(accountID: batch.accountID), account?.error == nil else {
+            try store.setHistoricalBatchPaused(batch.id, paused: true, notice: account?.error ?? "请恢复管理此账号后继续补归档")
+            historicalArchiveRunning = false
+            return
+        }
+        // Normal intake and its stability window take priority across every account.
+        guard !report.accounts.contains(where: { $0.report?.hasPendingIntake == true }) else { return }
+        guard !coordinator.due else { return }
+        guard let file = try store.nextHistoricalFile(batch.id) else {
+            throw SyncError.persistence("历史补归档剩余文件与进度不一致")
+        }
+        let index = ManagedRootIndex(root: worker.root, enumerate: archiveInventory)
+        // A single file per queue turn lets an already queued pause run before another file is picked up.
+        do { try worker.advanceHistoricalFile(file, index: index) }
+        catch let error as SyncError {
+            if case .persistence = error { throw error }
+            try store.setHistoricalBatchPaused(batch.id, paused: true, notice: error.description)
+        }
+        historicalArchiveRunning = try store.historicalBatchProgress()?.state == .running
+        historicalContinuationReady = historicalArchiveRunning
+    }
+
     func savedRootAccess() throws -> DirectoryLease {
         guard let root = try store.accounts.root() else { throw SyncError.message("请先选择文件保存位置") }
         return try authorizedRootAccess(root)
+    }
+
+    func archiveRestoreCandidates(accountID: String) throws -> [ContentEntity] {
+        try withArchiveRestoreWorker(accountID: accountID) { try $0.restoreCandidates() }
+    }
+
+    func restoreArchives(_ selected: [ContentEntity], accountID: String) throws -> ArchiveWorker.RestoreResult {
+        try withArchiveRestoreWorker(accountID: accountID) { try $0.restore(selected) }
+    }
+
+    private func withArchiveRestoreWorker<T>(accountID: String, _ action: (ArchiveWorker) throws -> T) throws -> T {
+        let root = try savedRootAccess()
+        let account = try store.accounts.account(accountID)
+        guard !account.removed else { throw SyncError.message("请先恢复管理此账号") }
+        let source = try sourceAuthorization(account)
+        defer { withExtendedLifetime((root, source)) {} }
+        let configured = try AccountManager(repository: store.accounts).validatedRoot()
+        return try action(ArchiveWorker(store: store, account: account, root: configured.url, intake: intake, watch: false))
     }
 
     private func authorizedRootAccess(_ root: ManagedRoot) throws -> DirectoryLease {
         let access = try rootAuthorization(root)
         try AccountManager(repository: store.accounts).refreshAuthorizedRoot(access.url, previous: root)
         return access
+    }
+
+    func previewHistoricalArchive(accountID: String, filter: HistoricalArchiveFilter) throws -> HistoricalArchivePreview {
+        let account = try store.accounts.account(accountID)
+        guard !account.removed, let root = try store.accounts.root() else {
+            throw SyncError.message("请先选择受管理的微信账号和保存位置")
+        }
+        let rootAccess = try rootAuthorization(root)
+        defer { withExtendedLifetime(rootAccess) {} }
+        let sourceAccess = try sourceAuthorization(account)
+        defer { withExtendedLifetime(sourceAccess) {} }
+        try root.validateAccess(to: rootAccess.url)
+        guard try canonicalDirectory(sourceAccess.url).path == account.source,
+              try readFileInfo(sourceAccess.url.path)?.identity == account.sourceIdentity else {
+            throw SyncError.message("账号源授权不匹配")
+        }
+        // The normal scan may reconcile the authorized root. A preview only validates it.
+        return try ArchiveWorker(store: store, account: account, root: root.url, intake: intake, watch: false)
+            .previewHistory(filter)
+    }
+
+    func withArchiveOrganizer<T>(accountID: String, _ action: (ArchiveOrganizer) throws -> T) throws -> T {
+        guard !halted, let root = try store.accounts.root() else {
+            throw SyncError.message("请核对账号归档目录的授权")
+        }
+        let account = try store.accounts.account(accountID)
+        let access = try rootAuthorization(root)
+        defer { withExtendedLifetime(access) {} }
+        let organizer = try ArchiveOrganizer(store: store, account: account, root: root, authorizedURL: access.url)
+        return try action(organizer)
+    }
+
+    func requestArchiveReconciliation(accountID: String) {
+        coordinator?.archiveWorker(accountID: accountID)?.events.rescan()
     }
 
     func snapshot() throws -> ApplicationSnapshot {
@@ -202,6 +316,7 @@ final class ApplicationSession {
         }
         return ApplicationSnapshot(root: try store.accounts.root(), canChooseRoot: try store.accounts.canChooseRoot(),
             accounts: accounts, readOnly: defaults, recoverable: lost, message: message,
-            restorableArchives: archives, unavailableSources: unavailableSources, syncStatus: syncStatus, accountIssues: accountIssues)
+            restorableArchives: archives, unavailableSources: unavailableSources, syncStatus: syncStatus, accountIssues: accountIssues,
+            historicalArchive: try archiveOnly ? store.historicalBatchProgress() : nil)
     }
 }

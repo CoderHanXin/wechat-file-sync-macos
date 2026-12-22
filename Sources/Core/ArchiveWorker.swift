@@ -2,6 +2,12 @@ import Foundation
 import SQLite3
 
 final class ArchiveWorker {
+    struct RestoreResult {
+        var available = 0
+        var issues: [String] = []
+        var notAttempted = 0
+    }
+
     let store: ContentRepository
     let account: Account
     let root: URL
@@ -12,6 +18,7 @@ final class ArchiveWorker {
     private let settle: TimeInterval
     private let clock: () -> Date
     private let checkpoint: ((ContentCheckpoint) throws -> Void)?
+    private let didCreateArchive: ((NewArchiveForTopics) -> Void)?
     private let lease: DirectoryLease?
     private var observations = [String: Observation]()
     private var nextFull = Date.distantPast
@@ -38,6 +45,7 @@ final class ArchiveWorker {
         store: ContentRepository, account: Account, root: URL, intake: ReceiptIntake = .weChat,
         settle: TimeInterval = 15,
         watch: Bool = true, lease: DirectoryLease? = nil, clock: @escaping () -> Date = Date.init,
+        didCreateArchive: ((NewArchiveForTopics) -> Void)? = nil,
         checkpoint: ((ContentCheckpoint) throws -> Void)? = nil
     ) {
         self.store = store
@@ -48,6 +56,7 @@ final class ArchiveWorker {
         self.clock = clock
         self.lease = lease
         self.checkpoint = checkpoint
+        self.didCreateArchive = didCreateArchive
         events = ArchiveEvents(
             source: account.source, archive: root.appendingPathComponent(account.archiveRelative).path)
         enableWatch = watch
@@ -70,10 +79,11 @@ final class ArchiveWorker {
         return try checks.archiveFolder()
     }
 
-    private func monthName(_ date: Date) -> String {
-        let calendar = Calendar(identifier: .gregorian)
-        return String(
-            format: "%04d-%02d", calendar.component(.year, from: date), calendar.component(.month, from: date))
+    func previewHistory(_ filter: HistoricalArchiveFilter) throws -> HistoricalArchivePreview {
+        _ = try validate()
+        let result = try HistoricalArchiveQuery(store: store, account: account, root: root, intake: intake).preview(filter)
+        _ = try validate()
+        return result
     }
 
     func scan(accept: Bool, index: ManagedRootIndex) throws {
@@ -81,6 +91,7 @@ final class ArchiveWorker {
         let now = clock()
         guard due || previousAccept != accept else { return }
         let folder = try validate()
+        let exclusions = try accept ? store.archiveExclusions() : ArchiveExclusions()
         if enableWatch, watch == nil { watch = ArchiveWatch(events) }
         var work = events.drain()
         var completed = false
@@ -99,7 +110,7 @@ final class ArchiveWorker {
             work.files.formUnion(try store.issues(id).map(\.relative))
         }
         if now >= nextMonth {
-            work.months.insert(monthName(now))
+            work.months.insert(ReceiptIntake.monthName(now))
             nextMonth = now.addingTimeInterval(watching ? 300 : 30)
         }
         if !accept {
@@ -134,16 +145,16 @@ final class ArchiveWorker {
             for name in names {
                 work.files.remove(name)
                 try inspect(
-                    name, tracked: rows[name], accept: accept, now: now, candidates: &candidates, touched: &touched,
-                    issues: &issues)
+                    name, tracked: rows[name], accept: accept, exclusions: exclusions, now: now,
+                    candidates: &candidates, touched: &touched, issues: &issues)
             }
         }
         for name in work.files where ReceiptIntake.isMonthlyFile(name) {
             _ = try hardPath(account.sourceURL, name)
             let row = try active(file: name)[name]
             try inspect(
-                name, tracked: row, accept: accept, now: now, candidates: &candidates, touched: &touched,
-                issues: &issues)
+                name, tracked: row, accept: accept, exclusions: exclusions, now: now,
+                candidates: &candidates, touched: &touched, issues: &issues)
         }
         if full {
             do {
@@ -172,9 +183,11 @@ final class ArchiveWorker {
                 }
             }
         }
-        for name in candidates.keys.sorted() {
+        for (name, info) in candidates.sorted(by: { $0.key < $1.key }) {
+            // Another name for this identity may have matched after this candidate was collected.
+            if !exclusions.isEmpty, try store.wasPresent(id, info.identity) { continue }
             do {
-                _ = try archive(name, info: candidates[name]!, folder: folder, index: index, restoring: nil)
+                _ = try archive(name, info: info, folder: folder, index: index, restoring: nil)
             } catch let error as SyncError {
                 if case .persistence = error { throw error }
                 try recordFailure(name, error, now)
@@ -225,8 +238,8 @@ final class ArchiveWorker {
     }
 
     private func inspect(
-        _ name: String, tracked: Tracked?, accept: Bool, now: Date, candidates: inout [String: FileInfo],
-        touched: inout Set<String>, issues: inout Set<String>
+        _ name: String, tracked: Tracked?, accept: Bool, exclusions: ArchiveExclusions, now: Date,
+        candidates: inout [String: FileInfo], touched: inout Set<String>, issues: inout Set<String>
     ) throws {
         guard ReceiptIntake.isMonthlyFile(name) else { return }
         let old = observations.removeValue(forKey: name)
@@ -245,12 +258,21 @@ final class ArchiveWorker {
         }
         guard accept else { return }
         if issues.remove(name) != nil { try store.recordIssue(id, relative: name, message: nil) }
-        guard let info, info.regular, !name.split(separator: "/")[1].hasPrefix("."),
-            try !store.wasPresent(id, info.identity)
-        else { return }
+        let filename = String(name.split(separator: "/")[1])
+        guard let info, info.regular, !filename.hasPrefix("."), try !store.wasPresent(id, info.identity) else { return }
         do {
             guard try intake.acceptsOrigin(OpenedContent.quarantineNoFollow(URL(fileURLWithPath: path))) else { return }
+            if let match = exclusions.firstMatch(in: filename) {
+                let source = try hardPath(account.sourceURL, name)
+                guard info.identity.device == account.sourceIdentity.device,
+                      try readFileInfo(source.path) == info else {
+                    throw SyncError.message("微信文件在核对排除规则期间已变化")
+                }
+                try store.recordArchiveExclusionSkip(account: id, relative: name, identity: info.identity, match: match)
+                return
+            }
         } catch let error as SyncError {
+            if case .persistence = error { throw error }
             try recordFailure(name, error, now)
             return
         }
@@ -266,16 +288,7 @@ final class ArchiveWorker {
     }
 
     private func locate(_ original: ContentEntity, index: ManagedRootIndex?) throws -> ContentEntity {
-        var item = original
-        let info = try readFileInfo(hardPath(root, item.relative).path)
-        if info?.regular == true && info?.identity == item.identity {
-            item.status = .ready
-        } else if let moved = try index?.find(item.identity) {
-            item.relative = moved
-            item.status = .ready
-        } else {
-            item.status = info == nil ? .missing : .conflict
-        }
+        let item = try observedArchive(original, in: root, index: index)
         if item != original { try store.put(item) }
         return item
     }
@@ -344,7 +357,7 @@ final class ArchiveWorker {
 
     private func archive(
         _ name: String, info: FileInfo, folder: URL, index: ManagedRootIndex,
-        restoring: ContentEntity?
+        restoring: ContentEntity?, historical: HistoricalBatchFile? = nil
     ) throws -> URL {
         let url = try hardPath(account.sourceURL, name)
         guard try readFileInfo(url.path) == info,
@@ -353,7 +366,12 @@ final class ArchiveWorker {
             throw SyncError.message("微信入口或来源标记已变化")
         }
         let existing = try restoring ?? store.matchingArchive(id, info.identity)
+        if let historical, existing != nil {
+            try completeHistoricalFile(historical, as: .skipped, detail: "已有归档记录")
+            return folder
+        }
         let originalName = URL(fileURLWithPath: name).lastPathComponent
+        let suggestTopic = historical == nil && restoring == nil && existing == nil
         let destination = try unusedDestination(folder, name: originalName)
         var item = ContentEntity(
             id: UUID().uuidString, accountID: id, relative: try relativePath(destination, in: root),
@@ -375,23 +393,31 @@ final class ArchiveWorker {
         try store.atomic {
             if item.status == .pending { try store.put(item) }
             if restoring == nil { try store.put(source) }
+            if let historical { try store.markHistoricalFileLinking(historical, entityID: item.id) }
             try db.execute(
                 "DELETE FROM archive_absent WHERE account_id=? AND entity_id=?", [.text(id), .text(item.id)])
         }
         if item.status == .ready { return root.appendingPathComponent(item.relative) }
         try checkpoint?(.planSaved)
+        var linkCreated = false
         do {
             _ = try validate()
             try ArchiveLink(account: account, root: root, intake: intake).create(
-                name, expected: info, target: item.relative, restoring: restoring != nil)
+                name, expected: info, target: item.relative, restoring: restoring != nil) { linkCreated = true }
         } catch {
             // If linkat succeeded before a concurrent rename, keep the durable intent.
             // A retry must not create a second archive for the same inode.
             if try readFileInfo(destination.path)?.identity == info.identity {
                 item.status = .ready
-                try store.put(item)
+                try saveCompletedArchive(item, historical: historical, topicName: suggestTopic ? originalName : nil)
                 events.rescan()
+                if historical != nil { return destination }
                 throw error
+            }
+            if let historical, linkCreated {
+                // linkat succeeded. Preserve the association even if the entry was moved or removed before verification.
+                try reconcileHistoricalLink(historical, entityID: item.id, index: ManagedRootIndex(root: root, enumerate: archiveInventory))
+                return destination
             }
             try store.atomic {
                 if restoring == nil {
@@ -402,18 +428,149 @@ final class ArchiveWorker {
                 } else {
                     try db.execute("DELETE FROM entities WHERE account_id=? AND id=?", [.text(id), .text(item.id)])
                 }
+                if let historical { try store.finishHistoricalFile(historical, as: .failed, detail: String(describing: error)) }
             }
+            if historical != nil { return destination }
             throw error
         }
         try checkpoint?(.swapped)
         item.status = .ready
-        try store.put(item)
+        try saveCompletedArchive(item, historical: historical, topicName: suggestTopic ? originalName : nil)
         return destination
+    }
+
+    private func saveCompletedArchive(_ item: ContentEntity, historical: HistoricalBatchFile?, topicName: String? = nil) throws {
+        if let historical {
+            try store.atomic {
+                try store.put(item)
+                try store.finishHistoricalFile(historical, as: .archived, detail: item.relative)
+            }
+        } else {
+            try store.put(item)
+            if let topicName {
+                didCreateArchive?(NewArchiveForTopics(accountID: id, entityID: item.id, originalName: topicName,
+                                                     archiveRelative: item.relative))
+            }
+        }
+    }
+
+    private func completeHistoricalFile(_ file: HistoricalBatchFile, as state: HistoricalFileState, detail: String) throws {
+        try store.atomic { try store.finishHistoricalFile(file, as: state, detail: detail) }
+    }
+
+    private func reconcileHistoricalLink(_ file: HistoricalBatchFile, entityID: String, index: ManagedRootIndex) throws {
+        guard let original = try entity(entityID), original.identity == file.identity else {
+            try completeHistoricalFile(file, as: .failed, detail: "无法核对中断的归档记录")
+            return
+        }
+        let observed: ContentEntity
+        do { observed = try observedArchive(original, in: root, index: index) }
+        catch {
+            try completeHistoricalFile(file, as: .failed, detail: String(describing: error))
+            return
+        }
+        if observed.status == .ready {
+            try saveCompletedArchive(observed, historical: file)
+        } else {
+            // A missing entry may have been removed by the user after linkat. Only explicit restore may recreate it.
+            try store.atomic {
+                try store.put(observed)
+                try store.finishHistoricalFile(file, as: .failed, detail: "中断后未找到归档入口，请使用「重新归档」")
+            }
+        }
+    }
+
+    func advanceHistoricalFile(_ file: HistoricalBatchFile, index: ManagedRootIndex) throws {
+        guard file.accountID == id else { throw SyncError.persistence("历史补归档账号已变化") }
+        let folder = try validate()
+        if file.state == .linking {
+            guard let entityID = file.entityID else { throw SyncError.persistence("历史补归档缺少建链记录") }
+            try reconcileHistoricalLink(file, entityID: entityID, index: index)
+            return
+        }
+        guard file.state == .pending, ReceiptIntake.isMonthlyFile(file.relative), validRelativePath(file.relative),
+              try store.wasPresent(id, file.identity) else {
+            try completeHistoricalFile(file, as: .skipped, detail: "历史文件身份或路径无法核对")
+            return
+        }
+        if try store.matchingArchive(id, file.identity) != nil {
+            try completeHistoricalFile(file, as: .skipped, detail: "已有归档记录")
+            return
+        }
+
+        let exclusions = try store.archiveExclusions()
+        let info: FileInfo
+        do {
+            guard let current = try historicalSourceInfo(file.relative, identity: file.identity) else {
+                throw SyncError.message("文件已移走、被替换或来源不符合归档条件")
+            }
+            info = current
+            for name in [file.relative] + file.alternateRelatives {
+                guard let match = exclusions.firstMatch(in: URL(fileURLWithPath: name).lastPathComponent) else { continue }
+                if name != file.relative, try historicalSourceInfo(name, identity: file.identity) == nil { continue }
+                throw SyncError.message(match.detail)
+            }
+        } catch {
+            try completeHistoricalFile(file, as: .skipped, detail: String(describing: error))
+            return
+        }
+        do {
+            _ = try archive(file.relative, info: info, folder: folder, index: index, restoring: nil, historical: file)
+        } catch let error as SyncError {
+            if case .persistence = error { throw error }
+            // If an error occurred after saving the intent, leave it for reconciliation on the next turn.
+            guard try store.nextHistoricalFile(file.batchID)?.state == .pending else { throw error }
+            try completeHistoricalFile(file, as: .failed, detail: error.description)
+        }
+    }
+
+    private func historicalSourceInfo(_ name: String, identity: Identity) throws -> FileInfo? {
+        guard ReceiptIntake.isMonthlyFile(name), validRelativePath(name) else { return nil }
+        let url = try hardPath(account.sourceURL, name)
+        guard !url.lastPathComponent.hasPrefix("."), let info = try readFileInfo(url.path),
+              info.regular, info.identity == identity, info.identity.device == account.sourceIdentity.device,
+              try intake.acceptsOrigin(OpenedContent.quarantineNoFollow(url)) else { return nil }
+        return info
     }
 
     func restore(_ key: String) throws -> URL {
         let folder = try validate()
         let index = ManagedRootIndex(root: root, enumerate: archiveInventory)
+        return try restore(key, folder: folder, index: index)
+    }
+
+    func restoreCandidates() throws -> [ContentEntity] {
+        _ = try validate()
+        let index = ManagedRootIndex(root: root, enumerate: archiveInventory)
+        return try store.restorable(id).compactMap { item in
+            let current = try locate(item, index: index)
+            return current.status == .ready ? nil : current
+        }
+    }
+
+    func restore(_ selected: [ContentEntity]) throws -> RestoreResult {
+        let folder = try validate()
+        let index = ManagedRootIndex(root: root, enumerate: archiveInventory)
+        var result = RestoreResult()
+        for (offset, item) in selected.enumerated() {
+            do {
+                guard item.accountID == id else { throw SyncError.message("归档记录不属于当前账号") }
+                _ = try restore(item.id, folder: folder, index: index)
+                result.available += 1
+            } catch {
+                let prefix = account.archiveRelative + "/"
+                let path = item.relative.hasPrefix(prefix) ? String(item.relative.dropFirst(prefix.count)) : item.relative
+                result.issues.append("\(path)：\(error)")
+                if error is SQLiteStoreError || isDatabaseBusy(error) {
+                    result.notAttempted = selected.count - offset - 1
+                    break
+                }
+            }
+        }
+        return result
+    }
+
+    private func restore(_ key: String, folder: URL, index: ManagedRootIndex) throws -> URL {
         guard let item = try entity(key) else { throw SyncError.message("归档记录已变化") }
         let current = try locate(item, index: index)
         if current.status == .ready { return root.appendingPathComponent(current.relative) }

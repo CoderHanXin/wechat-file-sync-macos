@@ -357,6 +357,9 @@ extension AccountRepository {
                     ("content_operations", "payload", "$.installedIdentity.device")
                 ]
             }
+            if try scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='historical_batch_files')") != 0 {
+                locations.append(("historical_batch_files", "identity", "$.device"))
+            }
             // A number previously attached to a different volume is ambiguous.
             // Refuse to merge those identities into the one being recovered.
             for (table, column, path) in locations {

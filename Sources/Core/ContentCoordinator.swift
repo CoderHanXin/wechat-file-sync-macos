@@ -6,6 +6,7 @@ final class ContentCoordinator {
     private let intake: ReceiptIntake
     private let settleSeconds: TimeInterval
     private let acceptNewFiles: Bool?
+    private let didCreateArchive: ((NewArchiveForTopics) -> Void)?
     private var workers: [String: ContentWorker] = [:]
 
     private var archives = [String:ArchiveWorker]()
@@ -16,11 +17,15 @@ final class ContentCoordinator {
         for worker in archives.values { worker.events.rescan() }
     }
 
+    func archiveWorker(accountID: String) -> ArchiveWorker? { archives[accountID] }
+
     init(store: ContentRepository, intake: ReceiptIntake = .weChat, settleSeconds: TimeInterval = 15, acceptNewFiles: Bool? = nil,
+         didCreateArchive: ((NewArchiveForTopics) -> Void)? = nil,
          authorize: @escaping (Account) throws -> DirectoryLease) {
         self.intake = intake
         self.store = store; self.settleSeconds = settleSeconds
         self.acceptNewFiles = acceptNewFiles; self.authorize = authorize
+        self.didCreateArchive = didCreateArchive
     }
 
     func scan() throws -> CoordinatorReport {
@@ -43,7 +48,7 @@ final class ContentCoordinator {
                 if current {
                     if archives[account.id] == nil {
                         archives[account.id] = ArchiveWorker(store:store, account:account, root:root.url,
-                            intake:intake, settle:settleSeconds, lease:lease)
+                            intake:intake, settle:settleSeconds, lease:lease, didCreateArchive:didCreateArchive)
                     }
                     let worker = archives[account.id]!
                     try worker.scan(accept:acceptNewFiles ?? account.intakeEnabled,index:index)

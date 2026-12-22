@@ -1,6 +1,12 @@
 # 微信文件同步开发规划
 
-> **0.8.0 当前规则**见[归档设计、升级与回退](archive-v0.8.md)和[隔离验证报告](validation-0.8.md)。下文为早期版本记录。
+V0.10.0 的安装、升级及多选移到废纸篓复核见[隔离验收](validation-0.10.0.md)。
+
+> **0.8.0 当前规则**见[归档设计、升级与回退](archive-v0.8.md)和[隔离验证报告](validation-0.8.md)。
+
+历史补归档见[首版设计方案](historical-archive-v1.md)和[第五步隔离验收与 V0.8.0 回归报告](historical-archive-v1-validation.md)。
+
+文件主题分类见[首版方案](topic-classification-v1.md)、[48 条合成验收用例](topic-classification-v1-test-cases.md)和[V0.10.0-rc.1 隔离验收](validation-0.10-rc.1.md)。下方保留早期版本记录。
 
 > 2026-12-17 更新　[方案 B 硬链接候选版与回退说明](hard-link-pilot.md) 说明 v5 的删除、只读、归档恢复及升级行为。下文的软链接规则适用于此前版本。
 

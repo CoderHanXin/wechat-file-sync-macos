@@ -1,10 +1,14 @@
 import Foundation
 
-/// Only for new v5 receipts. History, in-flight operations and explicit recovery
-/// still use the complete directory inventory and the original file identity.
+/// Receipt eligibility for new files and explicit historical intake. Maintenance
+/// and recovery still use the complete directory inventory and original identity.
 struct ReceiptIntake {
     let agent: String
     static let weChat = ReceiptIntake(agent: "WeChat")
+
+    static func monthName(_ date: Date, calendar: Calendar = Calendar(identifier: .gregorian)) -> String {
+        String(format: "%04d-%02d", calendar.component(.year, from: date), calendar.component(.month, from: date))
+    }
 
     static func isMonthlyFile(_ relative: String) -> Bool {
         let parts = relative.split(separator: "/", omittingEmptySubsequences: false)

@@ -110,6 +110,29 @@ struct ArchiveTests {
         #expect(try w.restore(key) == restored)
     }
 
+    @Test func rearchiveSelectionReportsUnavailableOriginalAndKeepsGoing() throws {
+        let f = try ArchiveFixture()
+        let gone = try f.files.incoming(0, "2026-11/01-gone.pdf")
+        let original = try f.files.incoming(0, "2026-11/02-available.pdf")
+        _ = try f.files.incoming(0, "2026-11/03-unselected.pdf")
+        try f.sync()
+        for name in ["01-gone.pdf", "02-available.pdf", "03-unselected.pdf"] {
+            try f.fm.removeItem(at: f.path(name))
+        }
+        try f.scan(full: true)
+        let selected = try f.store.restorable(f.a.id).filter { !$0.relative.hasSuffix("03-unselected.pdf") }
+            .sorted { $0.relative < $1.relative }
+        try f.fm.removeItem(at: gone)
+        let result = try f.worker.restore(selected)
+        #expect(result.available == 1)
+        #expect(result.notAttempted == 0)
+        #expect(result.issues.count == 1)
+        #expect(result.issues.first?.contains("01-gone.pdf") == true)
+        #expect(try readFileInfo(f.path("02-available.pdf").path) == readFileInfo(original.path))
+        #expect(try readFileInfo(f.path("01-gone.pdf").path) == nil)
+        #expect(try readFileInfo(f.path("03-unselected.pdf").path) == nil)
+    }
+
     @Test func moveAndDeleteSource() throws {
         let f = try ArchiveFixture()
         let file = try f.files.incoming(0)
